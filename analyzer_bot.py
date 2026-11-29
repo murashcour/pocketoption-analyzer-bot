@@ -264,6 +264,11 @@ DEFAULT_CONFIG = {
     # PATCH_097e: Flip Core
     "flip_core_atr_period": 14,
     "flip_core_atr_mult": 1.0,
+    # PATCH_101: geometric martingale
+    "martingale_mode": "classic",
+    "geometric_multiplier": 1.3,
+    "geometric_max_steps": 13,
+    "geometric_start_bet": 1.0,
 }
 # /DEFAULT_CONFIG_V2
 
@@ -766,6 +771,18 @@ def get_martingale_steps(balance: float, double_mode: bool = False) -> List[floa
     """
     PATCH_035: Ступени мартингейла (защита от кривых типов в конфиге).
     """
+    # PATCH_101: geometric martingale mode
+    _mm = CFG.get("martingale_mode", "classic")
+    if _mm == "geometric":
+        _mult = float(CFG.get("geometric_multiplier", 1.3))
+        _max = int(CFG.get("geometric_max_steps", 13))
+        _start = float(CFG.get("geometric_start_bet", 1.0))
+        _geo_steps = [round(_start * (_mult ** i), 2) for i in range(_max)]
+        if double_mode and CFG.get("double_martingale_enabled", False):
+            _geo_steps = [round(s * 2, 2) for s in _geo_steps]
+        logger.info(f"   PATCH_101: geometric x{_mult} x {_max} steps, start ${_start:.2f}")
+        return _geo_steps
+    
     # Бронебойное получение count
     raw_count = CFG.get("martingale_steps_count", 2)
     if isinstance(raw_count, (list, tuple)):
@@ -3029,7 +3046,9 @@ class Trader:
         # PATCH_100: drawdown mode
         _dd_mode_init = CFG.get("drawdown_mode", "percent")
         if _dd_mode_init == "usd":
-            _steps_init = int(CFG.get("martingale_steps_count", 5))
+            # PATCH_101: geometric aware
+            _mm_init = CFG.get("martingale_mode", "classic")
+            _steps_init = int(CFG.get("geometric_max_steps" if _mm_init == "geometric" else "martingale_steps_count", 5))
             _tbl_init = CFG.get("max_drawdown_usd_per_steps", {})
             _lim_init = float(_tbl_init.get(str(_steps_init), 58.49))
             logger.info(
@@ -3183,7 +3202,9 @@ class Trader:
                         _dd_hit = False
                         _dd_limit = 0.0
                         if _dd_mode == "usd":
-                            _steps = int(CFG.get("martingale_steps_count", 5))
+                            # PATCH_101: geometric aware
+                            _mm_dd = CFG.get("martingale_mode", "classic")
+                            _steps = int(CFG.get("geometric_max_steps" if _mm_dd == "geometric" else "martingale_steps_count", 5))
                             _table = CFG.get("max_drawdown_usd_per_steps", {})
                             _dd_limit = float(_table.get(str(_steps), 58.49))
                             if _dd_val >= _dd_limit:
