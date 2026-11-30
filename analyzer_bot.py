@@ -1935,6 +1935,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
     _cur_bet = float(CFG.get("geometric_start_bet", 1.0)) if _adaptive else None
     _cur_step = 1
     _series_pnl = 0.0
+    _series_trades = 0
     _max_steps = int(CFG.get("adaptive_max_steps", 13))
     _mult = float(CFG.get("adaptive_multiplier", 1.3))
     _threshold = float(CFG.get("adaptive_profit_threshold", 0.01))
@@ -1991,26 +1992,31 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             return False
 
         delta = B_now - B_start
-        # PATCH_102: adaptive update
+        # PATCH_103: adaptive update (counter+stack)
         if _adaptive:
             _series_pnl += delta
-            if delta < 0:  # LOSS
+            _series_trades += 1
+            if delta < 0:  # LOSS -> push stack
                 _cur_step += 1
                 _cur_bet = round(_cur_bet * _mult, 2)
+                if _cur_step > _max_steps:
+                    print(f"[ADAPTIVE] series LOST (stack {_cur_step-1}>{_max_steps}): "
+                          f"trades={_series_trades}, pnl={_series_pnl:.2f}")
+                    _cur_step = 1
+                    _cur_bet = float(CFG.get("geometric_start_bet", 1.0))
+                    _series_pnl = 0.0
+                    _series_trades = 0
             else:  # WIN
                 if _series_pnl > _threshold:
-                    # серия в плюсе — сброс
-                    _cur_bet = float(CFG.get("geometric_start_bet", 1.0))
+                    print(f"[ADAPTIVE] series WIN: trades={_series_trades}, "
+                          f"pnl={_series_pnl:.2f}, stack={_cur_step}")
                     _cur_step = 1
+                    _cur_bet = float(CFG.get("geometric_start_bet", 1.0))
                     _series_pnl = 0.0
+                    _series_trades = 0
                 else:
-                    # плюс, но серия ещё не в плюсе — уменьшаем ставку
                     _cur_bet = round(_cur_bet / _mult, 2)
                     _cur_step = max(1, _cur_step - 1)
-            if _cur_step > _max_steps:
-                _cur_step = 1
-                _cur_bet = float(CFG.get("geometric_start_bet", 1.0))
-                _series_pnl = 0.0
 
         logger.info(f"🏁 Итог 1..{step_num}: ${B_start:.2f} → ${B_now:.2f} (Δ {delta:+.2f})")
         
