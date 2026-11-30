@@ -269,6 +269,11 @@ DEFAULT_CONFIG = {
     "geometric_multiplier": 1.3,
     "geometric_max_steps": 13,
     "geometric_start_bet": 1.0,
+    # PATCH_102: adaptive
+    "adaptive_martingale": True,
+    "adaptive_multiplier": 1.3,
+    "adaptive_max_steps": 13,
+    "adaptive_profit_threshold": 0.01,
 }
 # /DEFAULT_CONFIG_V2
 
@@ -768,6 +773,18 @@ async def check_payout(client, asset: str) -> Optional[float]:
 # ==================== РАСЧЁТ СТУПЕНЕЙ ====================
 # ==================== MARTINGALE STEPS ====================
 def get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:
+    """PATCH_102: adaptive geometric martingale.
+    Возвращает список шагов, но реальная ставка пересчитывается в цикле серии.
+    Здесь — только стартовый список для обратной совместимости."""
+    if CFG.get("adaptive_martingale", False):
+        start = float(CFG.get("geometric_start_bet", 1.0))
+        return [round(start * (CFG.get("adaptive_multiplier", 1.3) ** i), 2)
+                for i in range(int(CFG.get("adaptive_max_steps", 13)))]
+    # ... остальной старый код (classic/geometric) без изменений ...
+    return _old_get_martingale_steps(balance, double_mode)
+
+
+def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:
     """
     PATCH_035: Ступени мартингейла (защита от кривых типов в конфиге).
     """
@@ -1913,6 +1930,14 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
         return False
 
     steps = get_martingale_steps(B_start, double_mode=getattr(state, "double_mode_active", False))
+    # PATCH_102: adaptive state
+    _adaptive = CFG.get("adaptive_martingale", False)
+    _cur_bet = float(CFG.get("geometric_start_bet", 1.0)) if _adaptive else None
+    _cur_step = 1
+    _series_pnl = 0.0
+    _max_steps = int(CFG.get("adaptive_max_steps", 13))
+    _mult = float(CFG.get("adaptive_multiplier", 1.3))
+    _threshold = float(CFG.get("adaptive_profit_threshold", 0.01))
     if state is not None: state.last_steps = steps
     
     raw_steps = CFG.get("analysis_steps", [1, 3, 6])
@@ -1936,6 +1961,8 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
 
     for i in range(len(steps)):
         step_num = i + 1
+        if _adaptive:
+            steps[step_num - 1] = _cur_bet
         if stopper.requested(): return False
 
         # PATCH_043: подхватываем обновлённый сигнал из state (после анализа)
@@ -1964,6 +1991,27 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             return False
 
         delta = B_now - B_start
+        # PATCH_102: adaptive update
+        if _adaptive:
+            _series_pnl += delta
+            if delta < 0:  # LOSS
+                _cur_step += 1
+                _cur_bet = round(_cur_bet * _mult, 2)
+            else:  # WIN
+                if _series_pnl > _threshold:
+                    # серия в плюсе — сброс
+                    _cur_bet = float(CFG.get("geometric_start_bet", 1.0))
+                    _cur_step = 1
+                    _series_pnl = 0.0
+                else:
+                    # плюс, но серия ещё не в плюсе — уменьшаем ставку
+                    _cur_bet = round(_cur_bet / _mult, 2)
+                    _cur_step = max(1, _cur_step - 1)
+            if _cur_step > _max_steps:
+                _cur_step = 1
+                _cur_bet = float(CFG.get("geometric_start_bet", 1.0))
+                _series_pnl = 0.0
+
         logger.info(f"🏁 Итог 1..{step_num}: ${B_start:.2f} → ${B_now:.2f} (Δ {delta:+.2f})")
         
         if delta > 0:

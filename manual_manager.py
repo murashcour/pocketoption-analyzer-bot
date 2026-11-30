@@ -10,6 +10,13 @@ from BinaryOptionsToolsV2 import PocketOptionAsync
 FIRST_BET = 1.0
 MULTIPLIER = 2.3
 MAX_STEPS = int(os.getenv("MM_MAX_STEPS", "5"))
+# PATCH_102: adaptive geometric
+ADAPTIVE = os.getenv("MM_ADAPTIVE", "1") == "1"
+ADAPTIVE_MULT = float(os.getenv("MM_ADAPTIVE_MULT", "1.3"))
+ADAPTIVE_MAX_STEPS = int(os.getenv("MM_ADAPTIVE_MAX", "13"))
+ADAPTIVE_THRESHOLD = float(os.getenv("MM_ADAPTIVE_THRESHOLD", "0.01"))
+START_BET = float(os.getenv("MM_START_BET", "1.0"))
+
 PAYOUT = 0.92
 TARGET_PCT = 10.0
 STOP_LOSS_PCT = 35.0
@@ -28,6 +35,11 @@ class ManualManager:
         self.seen_ids = set()
         self.stopped = False
         self.steps = []
+        # PATCH_102
+        self.cur_bet = START_BET
+        self.cur_step = 1
+        self.series_pnl = 0.0
+
         self.start_ts = 0.0
         # PATCH_070
         self.series_wins = 0
@@ -177,9 +189,12 @@ class ManualManager:
         print("\n".join(lines))
 
     def get_bet(self):
+        if ADAPTIVE:
+            return round(self.cur_bet, 2)
         if self.current_step <= MAX_STEPS:
             return self.steps[self.current_step - 1]["bet"]
         return self.steps[-1]["bet"]
+
 
     async def run(self):
         async with PocketOptionAsync(ssid=self.ssid) as client:
@@ -247,9 +262,22 @@ class ManualManager:
                             self.series_wins += 1
                             if 1 <= prev_step <= 7:
                                 self.wins_by_attempt[prev_step] = self.wins_by_attempt.get(prev_step, 0) + 1
-                            self.current_step = 1
+                            # PATCH_102: adaptive update
+                            if ADAPTIVE:
+                                self.series_pnl += profit
+                                if self.series_pnl > ADAPTIVE_THRESHOLD:
+                                    self.cur_bet = START_BET
+                                    self.cur_step = 1
+                                    self.series_pnl = 0.0
+                                    self.current_step = 1
+                                else:
+                                    self.cur_bet = round(self.cur_bet / ADAPTIVE_MULT, 2)
+                                    self.cur_step = max(1, self.cur_step - 1)
+                                    self.current_step = self.cur_step
+                            else:
+                                self.current_step = 1
                             print(f"\n✅ WIN {asset}: +${profit:.2f}. Серия окончена.")
-                            print(f"🎯 Следующая ставка: ${self.get_bet():.2f} (Шаг 1/{MAX_STEPS})")
+                            print(f"🎯 Следующая ставка: ${self.get_bet():.2f} (Шаг {self.current_step}/{MAX_STEPS})")
                             self.last_deal = {"asset": asset, "profit": profit}
                             self._print_card(); self._write_hud()
                         else:
