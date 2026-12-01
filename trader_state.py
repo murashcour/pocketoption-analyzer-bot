@@ -166,7 +166,16 @@ class TraderState:
             if self.start_timestamp <= 0:
                 self.start_timestamp = time.time()
 
-            recent = [d for d in closed if d.get("openTimestamp", 0) >= self.start_timestamp]
+            # RU: Не подтягивать старые сделки, если текущая сессия еще не открыла ни одной сделки
+            # EN: Do not pull past broker deals if current session hasn't opened any trades yet
+            if self.total_series == 0 and not self.trade_ids:
+                return
+
+            if self.trade_ids:
+                recent = [d for d in closed if d.get("id") in self.trade_ids]
+            else:
+                recent = [d for d in closed if d.get("openTimestamp", 0) >= self.start_timestamp]
+
             if recent:
                 logger.info(f"PATCH_021: start={self.start_timestamp:.0f}, open[0]={recent[0].get('openTimestamp')}, recent={len(recent)}")
 

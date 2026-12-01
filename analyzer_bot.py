@@ -848,6 +848,9 @@ async def main():
 
     CFG = load_config()
     CFG = settings_menu(CFG)
+    from config_manager import CFG as CM_CFG
+    CM_CFG.clear()
+    CM_CFG.update(CFG)
 
     print("\n" + "=" * 60)
     print("  Запуск торговли...")

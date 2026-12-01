@@ -155,10 +155,13 @@ def main():
 
     dd = data.get("drawdown_threshold", 0)
     dd_pct = data.get("drawdown_pct", 0)
-    dd_color = _delta_color(-dd_pct) if dd_pct > 0 else GRAY
-    lines.append(_line(
-        f"Просадка:    {dd_color}${dd:.2f} ({dd_pct:+.1f}%){RESET}"
-    ))
+    if dd_pct < 0:
+        dd_disp = f"{GREEN}${dd:.2f} (+{abs(dd_pct):.1f}% запас){RESET}"
+    elif dd_pct > 0:
+        dd_disp = f"{RED}${dd:.2f} (-{dd_pct:.1f}%){RESET}"
+    else:
+        dd_disp = f"${dd:.2f} (0.0%)"
+    lines.append(_line(f"Просадка:    {dd_disp}"))
 
     next_ref = data.get("next_ref", 0)
     lines.append(_line(f"Следующая:   ${next_ref:.2f}"))

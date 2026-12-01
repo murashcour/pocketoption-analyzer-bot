@@ -40,7 +40,7 @@ CFG = {}
 # =====================================================================
 DEFAULT_CONFIG = {
     "expiration": 60,
-    "strategy_mode": "Classic",
+    "strategy_mode": "FlipCore",
     "history_window_minutes": 1440,        # 24ч для бэктеста / 24h backtest window
     "recalc_interval_sec": 18000,          # 5ч — интервал пересчёта / 5h recalc interval
     "recalc_pause_sec": 1800,              # 30м — пауза во время пересчёта / 30m recalc pause
@@ -199,15 +199,24 @@ def load_config() -> dict:
             logger.warning(f"Ошибка чтения config.json: {e}")
     else:
         save_config(cfg)
+    CFG.clear()
+    CFG.update(cfg)
     return cfg
 
 
 def save_config(cfg: dict):
+    CFG.clear()
+    CFG.update(cfg)
     try:
         with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logger.error(f"Ошибка сохранения config.json: {e}")
+
+
+# RU: Инициализация глобального словаря настроек при импорте модуля
+# EN: Initialize master global config dictionary at module import time
+load_config()
 
 
 def reset_config() -> dict:
@@ -401,7 +410,7 @@ MENU_CATEGORIES = {
 # =====================================================================
 def show_main_menu(cfg: dict):
     W = 72
-    strat = cfg.get("strategy_mode", "SR_CCI")
+    strat = cfg.get("strategy_mode", "FlipCore")
     exp = cfg.get("expiration", 60)
     ad_on = cfg.get("adaptive_martingale", True)
     if ad_on:
@@ -547,16 +556,21 @@ def settings_menu(cfg: dict) -> dict:
         choice = input("Выбор: ").strip().lower()
 
         if choice in ("", "start", "go", "s"):
+            save_config(cfg)
+            CFG.clear()
+            CFG.update(cfg)
             return cfg
         if choice == "q":
             print("Выход.")
             sys.exit(0)
         if choice == "r":
             cfg = reset_config()
+            CFG.clear()
+            CFG.update(cfg)
             print("✅ Настройки сброшены на дефолтные")
             continue
 
         if choice in MENU_CATEGORIES:
             submenu_loop(choice, cfg)
         else:
-            print("  ⚠️ Выберите категорию [1..6], [Enter] для старта или [q] для выхода")
+            print("  ⚠️ Выберите категорию [1..7], [Enter] для старта или [q] для выхода")

@@ -49,16 +49,23 @@ async def full_analysis(client, pair: str) -> Tuple[Optional[str], Optional[floa
     RU: Мульти-ТФ анализ: 1м + 5м + S/R + ATR + фильтры. Возвращает (сигнал, цена, причина).
     EN: Multi-TF analysis: 1m + 5m + S/R + ATR + filters. Returns (signal, price, reason).
     """
+    strat_mode = CFG.get("strategy_mode", "FlipCore")
+    logger.info(f"   [Стратегия: {strat_mode}] Анализ {pair}...")
+
     # [DeepSeek / Исходный код: PATCH_097e]
     # RU: Маршрутизация на FlipCore при выборе стратегии
     # EN: Route to FlipCore engine when configured
-    if CFG.get("strategy_mode") == "FlipCore" and FLIP_CORE_AVAILABLE:
-        return await full_analysis_flip_core(client, pair, CFG, fetch_candles, get_current_price)
+    if strat_mode == "FlipCore":
+        if FLIP_CORE_AVAILABLE:
+            return await full_analysis_flip_core(client, pair, CFG, fetch_candles, get_current_price)
+        else:
+            logger.error("   ❌ Модуль strategy_flip_core недоступен! Проверьте импорт.")
+            return None, None, "FLIP_CORE_UNAVAILABLE"
 
     # [DeepSeek / Исходный код: PATCH_041]
     # RU: Маршрутизация на SR_CCI (BinoView clone)
     # EN: Route to SR_CCI engine (BinoView clone)
-    if CFG.get("strategy_mode") == "SR_CCI":
+    if strat_mode == "SR_CCI":
         return await full_analysis_sr_cci(client, pair, CFG, fetch_candles, get_current_price)
 
     # =================================================================
