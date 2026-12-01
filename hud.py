@@ -143,6 +143,11 @@ def render_hud(
     lines = []
     lines.append("╔" + "═" * (W + 2) + "╗")
     lines.append(_line(f"{BOLD}{CYAN}📊 POCKET OPTION ANALYZER{RESET}{double_str}"))
+
+    strat = getattr(state, "strategy_mode", None)
+    if strat:
+        lines.append(_line(f"Стратегия:   {BOLD}{YELLOW}{strat}{RESET}"))
+
     lines.append("╠" + "═" * (W + 2) + "╣")
 
     lines.append(_line(
@@ -170,8 +175,12 @@ def render_hud(
 
     att = getattr(state, "wins_by_attempt", {})
     if att:
-        att_str = ", ".join(f"{k}:{att.get(k, 0)}" for k in (1, 2, 3, 4, 5, 6, 7))
-        lines.append(_line(f"По попыткам: {att_str}"))
+        items = []
+        for k in range(1, 14):
+            val = att.get(k, att.get(str(k), 0))
+            if val > 0 or k <= 4:
+                items.append(f"{k}:{val}")
+        lines.append(_line(f"По попыткам: {', '.join(items)}"))
 
     # [Arena.ai Agent / Патч: Статус адаптивной лестницы в карточке]
     ad_step = getattr(state, "adaptive_step", 1)
@@ -237,6 +246,7 @@ def save_hud_to_json(
         "uptime_str": uptime_str,
         "start_balance": round(start_bal, 2),
         "double_mode": double_mode,
+        "strategy_mode": getattr(state, "strategy_mode", "FlipCore"),
         "wr_series": round(series_wr, 1),
         "wr_trades": round(trade_wr, 1),
         "total_series": state.total_series,

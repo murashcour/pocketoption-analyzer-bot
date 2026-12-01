@@ -88,7 +88,7 @@
     4,
     5
   ],
-  "strategy_mode": "SR_CCI",
+  "strategy_mode": "FlipCore",
   "sr_cci_left": 4,
   "sr_cci_right": 2,
   "sr_cci_no_signal_pause_sec": 15,

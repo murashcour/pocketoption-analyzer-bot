@@ -99,6 +99,10 @@ def main():
         title += f" {MAGENTA}[УДВОЕНИЕ]{RESET}"
     lines.append(_line(title))
 
+    strat = data.get("strategy_mode", "")
+    if strat:
+        lines.append(_line(f"Стратегия:   {BOLD}{YELLOW}{strat}{RESET}"))
+
     st_time = data.get("start_time_str", "")
     st_tz = data.get("start_tz_str", "")
     up_str = data.get("uptime_str", "")
@@ -163,8 +167,12 @@ def main():
 
     att = data.get("wins_by_attempt", {})
     if att:
-        att_str = ", ".join(f"{k}:{att.get(str(k), att.get(k, 0))}" for k in (1, 2, 3, 4, 5, 6, 7))
-        lines.append(_line(f"По попыткам: {att_str}"))
+        items = []
+        for k in range(1, 14):
+            val = att.get(str(k), att.get(k, 0))
+            if val > 0 or k <= 4:
+                items.append(f"{k}:{val}")
+        lines.append(_line(f"По попыткам: {', '.join(items)}"))
 
     # [Arena.ai Agent / Патч: Отображение адаптивной лестницы]
     ad_step = data.get("adaptive_step", 1)

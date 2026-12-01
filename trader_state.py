@@ -62,6 +62,7 @@ class TraderState:
         self.double_mode_active = False
         self.double_pnl_start = 0.0
         self.max_trades = CFG.get("max_trades_count", 100) if CFG.get("max_trades_enabled", False) else None
+        self.strategy_mode = CFG.get("strategy_mode", "FlipCore")
 
         # [Arena.ai Agent / Патч: Лестница x1.3]
         # RU: Поля адаптивной геометрической лестницы x1.3, сохраняемые между вызовами.
