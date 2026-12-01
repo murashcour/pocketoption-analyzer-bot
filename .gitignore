@@ -1,5 +1,6 @@
 # === Python ===
 __pycache__/
+.cache/
 *.py[cod]
 *$py.class
 *.so
@@ -28,6 +29,13 @@ ENV/
 
 # === Bot-specific ===
 config.json
+pair_payouts.json
+hud_manual.json
+pair_stats*.json
+*.bundle
+*.tar.gz
+*.zip
+patches/
 *.log
 stop.flag
 *.pid

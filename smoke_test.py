@@ -21,113 +21,101 @@ import builtins
 import sys
 from pathlib import Path
 
-FILE = Path("analyzer_bot.py")
-if not FILE.exists():
-    print(f"❌ Файл {FILE} не найден")
-    sys.exit(1)
+FILES_TO_CHECK = [
+    Path("analyzer_bot.py"),
+    Path("analyzer_manual.py"),
+    Path("strategy_flip_core.py"),
+    Path("strategy_sr_cci.py"),
+    Path("strategy_classic.py"),
+    Path("strategy_orchestrator.py"),
+    Path("config_manager.py"),
+    Path("pairs_manager.py"),
+    Path("market_data.py"),
+    Path("execution_engine.py"),
+]
 
-src = FILE.read_text(encoding="utf-8")
-tree = ast.parse(src)
+def check_file(file_path: Path) -> bool:
+    if not file_path.exists():
+        print(f"❌ Файл {file_path} не найден")
+        return False
 
-# === 1. Собираем все определённые имена на уровне модуля ===
-module_names = set()
+    src = file_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        print(f"❌ {file_path}: Синтаксическая ошибка: {e}")
+        return False
 
-for node in ast.walk(tree):
-    if isinstance(node, ast.FunctionDef) or isinstance(node, ast.AsyncFunctionDef):
-        module_names.add(node.name)
-    elif isinstance(node, ast.ClassDef):
-        module_names.add(node.name)
-    elif isinstance(node, ast.Assign):
-        for t in node.targets:
-            if isinstance(t, ast.Name):
-                module_names.add(t.id)
-    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-        module_names.add(node.target.id)
-    elif isinstance(node, ast.Import):
-        for alias in node.names:
-            module_names.add(alias.asname or alias.name.split(".")[0])
-    elif isinstance(node, ast.ImportFrom):
-        for alias in node.names:
-            module_names.add(alias.asname or alias.name)
+    module_names = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__builtins__"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            module_names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    module_names.add(t.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            module_names.add(node.target.id)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                module_names.add(a.asname or a.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                module_names.add(a.asname or a.name)
 
-# Встроенные имена
-builtin_names = set(dir(builtins))
-# Добавим частые глобалы
-module_names.update({
-    "__name__", "__file__", "__doc__", "__builtins__",
-})
+    calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            calls.append((node.lineno, node.func.id))
 
-# === 2. Собираем все Call-узлы ===
-# Для каждого Call берём имя вызываемого: Name(id=...) или Attribute(...)
-calls = []   # (lineno, name)
+    local_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for arg in node.args.args + node.args.kwonlyargs + node.args.posonlyargs:
+                local_names.add(arg.arg)
+            if node.args.vararg:
+                local_names.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                local_names.add(node.args.kwarg.arg)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    local_names.add(t.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            local_names.add(node.target.id)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            local_names.add(node.target.id)
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            local_names.add(node.target.id)
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if item.optional_vars and isinstance(item.optional_vars, ast.Name):
+                    local_names.add(item.optional_vars.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            local_names.add(node.name)
+        elif isinstance(node, ast.comprehension) and isinstance(node.target, ast.Name):
+            local_names.add(node.target.id)
 
-for node in ast.walk(tree):
-    if isinstance(node, ast.Call):
-        func = node.func
-        if isinstance(func, ast.Name):
-            calls.append((node.lineno, func.id))
-        elif isinstance(func, ast.Attribute):
-            # x.method() — игнорируем, т.к. методы объектов
-            pass
+    defined = module_names | local_names
+    unknown = [(l, n) for l, n in calls if n not in defined]
 
-# === 3. Собираем локальные имена (параметры, локальные переменные) ===
-# Сложно точно — упростим: собираем все Assign/For/With/Except/comprehension
-local_names = set()
+    if unknown:
+        print(f"⚠ {file_path}: Найдено {len(unknown)} вызовов неизвестных имён (строки: {[l for l, _ in unknown[:5]]})")
+        return False
+    else:
+        print(f"✅ {str(file_path):25}: Все Call-узлы валидны ({len(calls)} вызовов, {len(src.splitlines())} строк)")
+        return True
 
-for node in ast.walk(tree):
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        # параметры
-        for arg in node.args.args + node.args.kwonlyargs + node.args.posonlyargs:
-            local_names.add(arg.arg)
-        if node.args.vararg:
-            local_names.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            local_names.add(node.args.kwarg.arg)
-    elif isinstance(node, ast.Assign):
-        for t in node.targets:
-            if isinstance(t, ast.Name):
-                local_names.add(t.id)
-    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-        local_names.add(node.target.id)
-    elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-        local_names.add(node.target.id)
-    elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-        local_names.add(node.target.id)
-    elif isinstance(node, ast.With):
-        for item in node.items:
-            if item.optional_vars and isinstance(item.optional_vars, ast.Name):
-                local_names.add(item.optional_vars.id)
-    elif isinstance(node, ast.ExceptHandler) and node.name:
-        local_names.add(node.name)
-    elif isinstance(node, ast.comprehension) and isinstance(node.target, ast.Name):
-        local_names.add(node.target.id)
+def main():
+    print("=== SMOKE TEST: ПРОВЕРКА МОДУЛЕЙ ЧЕРЕЗ AST ===")
+    all_ok = True
+    for p in FILES_TO_CHECK:
+        if not check_file(p):
+            all_ok = False
 
-# === 4. Сверяем ===
-defined = module_names | local_names | builtin_names
+    if not all_ok:
+        sys.exit(2)
+    print("\n🎉 Все ключевые модули прошли smoke-тест без ошибок имён и синтаксиса!")
 
-unknown_calls = []
-for lineno, name in calls:
-    if name not in defined:
-        unknown_calls.append((lineno, name))
-
-# === 5. Отчёт ===
-print(f"📄 Файл: {FILE}")
-print(f"   Всего строк: {len(src.splitlines())}")
-print(f"   Определено имён (module): {len(module_names)}")
-print(f"   Локальных имён: {len(local_names)}")
-print(f"   Всего Call-узлов: {len(calls)}")
-print()
-
-if unknown_calls:
-    print(f"⚠ Найдено {len(unknown_calls)} вызовов неизвестных имён:")
-    for lineno, name in unknown_calls:
-        print(f"   строка {lineno}: {name}()")
-    print()
-    print("ВНИМАНИЕ: возможен NameError при выполнении.")
-    print("Проверь каждое имя вручную — возможно, это метод объекта,")
-    print("который ast не смог отследить, или действительно баг.")
-    sys.exit(2)
-else:
-    print("✅ Все Call-узлы ссылаются на известные имена.")
-    print("   Модуль должен импортироваться без NameError.")
-    sys.exit(0)
+if __name__ == "__main__":
+    main()

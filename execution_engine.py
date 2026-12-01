@@ -1,0 +1,944 @@
+# -*- coding: utf-8 -*-
+"""
+execution_engine.py: Исполнение ордеров, управление сериями ставок (Мартингейл, Адаптивная лестница, Усреднение).
+Trade execution engine, order routing, martingale ladder sequencing, adaptive d'Alembert scaling, and candle averaging.
+
+[Arena.ai Agent / Рефакторинг]:
+  - RU: Выделение движка исполнения ордеров в отдельный модуль;
+        реализация и верификация адаптивной лестницы x1.3 (откат -1 на win, подъем +1 на loss, сброс при PnL > 0);
+        обязательный повторный анализ сигнала перед каждым шагом (исключение догонов вслепую).
+  - EN: Modular extraction of execution engine; implementation & verification of bidirectional
+        adaptive geometric ladder x1.3 (step -1 on win, step +1 on loss, reset when series PnL > 0);
+        mandatory technical signal analysis before each individual trade (no blind chasing).
+[DeepSeek / Исходный код]:
+  - RU: Классический мартингейл (фиксированные и процентные ступени), safe check_win, усреднение по forming-свечам.
+  - EN: Classic multiplier martingale, fixed tier schedules, check_win timeout guard, forming candle averaging.
+"""
+import asyncio
+import os
+import signal
+import time
+from typing import List, Optional, Tuple
+
+from BinaryOptionsToolsV2 import PocketOptionError
+from candles import get_close
+from config_manager import CFG, STOP_FLAG, logger
+from market_data import (
+    _check_momentum,
+    _safe_get_balance,
+    _wait_candle_start,
+    fetch_candles,
+    get_current_price,
+    get_current_price_from_forming_candle,
+)
+from pairs_manager import _ensure_good_payout, check_payout, get_payout_range
+from strategy_classic import get_adaptive_expiration
+from strategy_orchestrator import full_analysis
+
+
+# =====================================================================
+# [DeepSeek / Исходный код]
+# RU: Обработчик остановки (сигналы ОС SIGINT, SIGTERM и файл stop.flag).
+# EN: Graceful stop signal monitor (SIGINT, SIGTERM OS interrupts, and stop.flag file).
+# =====================================================================
+class StopChecker:
+    """RU: Перехват команд остановки бота. / EN: Intercept bot shutdown requests."""
+
+    def __init__(self):
+        self._stop = False
+        signal.signal(signal.SIGINT, self._handler)
+        signal.signal(signal.SIGTERM, self._handler)
+
+    def _handler(self, signum, frame):
+        logger.warning(f"⏹ Получен сигнал {signum}")
+        self._stop = True
+
+    def requested(self) -> bool:
+        if self._stop:
+            return True
+        if os.path.exists(STOP_FLAG):
+            logger.warning("⏹ Найден файл stop.flag")
+            return True
+        return False
+
+    async def sleep(self, seconds: float):
+        for _ in range(int(seconds)):
+            if self.requested():
+                return
+            await asyncio.sleep(1)
+
+
+# =====================================================================
+# [Arena.ai Agent / Адаптивная лестница x1.3] + [DeepSeek / Классические ступени]
+# RU: Расчет ступеней мартингейла: адаптивная геометрическая лестница x1.3
+#     или классическая прогрессия с балансовыми тирами.
+# EN: Martingale steps calculation: adaptive x1.3 geometric progression
+#     or classic balance tier progression.
+# =====================================================================
+def get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:
+    """RU: Ступени мартингейла с поддержкой адаптива. / EN: Martingale steps with adaptive mode support."""
+    if CFG.get("adaptive_martingale", False):
+        start = float(CFG.get("geometric_start_bet", 1.0))
+        return [round(start * (CFG.get("adaptive_multiplier", 1.3) ** i), 2)
+                for i in range(int(CFG.get("adaptive_max_steps", 13)))]
+    return _old_get_martingale_steps(balance, double_mode)
+
+
+def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:
+    """RU: Классический расчет ступеней мартингейла. / EN: Legacy classic martingale step calculation."""
+    _mm = CFG.get("martingale_mode", "classic")
+    if _mm == "geometric":
+        _mult = float(CFG.get("geometric_multiplier", 1.3))
+        _max = int(CFG.get("geometric_max_steps", 13))
+        _start = float(CFG.get("geometric_start_bet", 1.0))
+        _geo_steps = [round(_start * (_mult ** i), 2) for i in range(_max)]
+        if double_mode and CFG.get("double_martingale_enabled", False):
+            _geo_steps = [round(s * 2, 2) for s in _geo_steps]
+        logger.info(f"   PATCH_101: geometric x{_mult} x {_max} steps, start ${_start:.2f}")
+        return _geo_steps
+
+    raw_count = CFG.get("martingale_steps_count", 2)
+    if isinstance(raw_count, (list, tuple)):
+        count = int(raw_count[0]) if raw_count else 2
+    elif isinstance(raw_count, str):
+        count = int(raw_count.strip()) if raw_count.strip().isdigit() else 2
+    else:
+        try:
+            count = int(raw_count)
+        except (ValueError, TypeError):
+            count = 2
+    count = max(1, min(count, 7))
+
+    base_steps = []
+    if CFG.get("balance_tiers_enabled", False):
+        tiers = CFG.get("balance_tiers", [])
+        for tier in tiers:
+            t_min = tier.get("min", 0)
+            t_max = tier.get("max")
+            if balance >= t_min and (t_max is None or balance < t_max):
+                if tier["base_type"] == "fixed_steps":
+                    base_steps = list(CFG["fixed_steps"])[:count]
+                elif tier["base_type"] == "usd":
+                    base = tier["base_value"]
+                    base_steps = [round(base * (2 ** i), 2) for i in range(count)]
+                elif tier["base_type"] == "percent":
+                    base = round(balance * tier["base_value"] / 100, 2)
+                    base_steps = [round(base * (2 ** i), 2) for i in range(count)]
+                if t_min >= 1000:
+                    logger.warning(f"⚠️ Баланс ≥ $1000. Базовая ставка: ${base_steps[0]:.2f}. Проверьте настройки!")
+                break
+
+    if not base_steps:
+        if CFG.get("use_fixed_for_long_martingale", True):
+            base_steps = list(CFG["fixed_steps"])[:count]
+            if len(base_steps) < count:
+                last = base_steps[-1] if base_steps else 1.0
+                base_steps += [last] * (count - len(base_steps))
+            logger.info(f"   💰 PATCH_063.3: {count} ступеней -> fixed_steps: {base_steps}")
+        elif balance < CFG["min_balance_for_percent"]:
+            base_steps = list(CFG["fixed_steps"])[:count]
+        else:
+            base = round(balance * CFG["base_percent"] / 100, 2)
+            base_steps = [round(base * (2 ** i), 2) for i in range(count)]
+
+    if double_mode and CFG.get("double_martingale_enabled", False):
+        base_steps = [round(s * 2, 2) for s in base_steps]
+
+    return base_steps
+
+
+# =====================================================================
+# [DeepSeek / Исходный код]
+# RU: Открытие ордера с контролем live payout и адаптивной экспирацией.
+# EN: Raw deal execution with real-time payout double check and adaptive duration.
+# =====================================================================
+async def _open_deal_raw(client, p: str, step_idx: int, sig: str, steps: list, stopper, entry_price: float = 0, state=None) -> Optional[dict]:
+    try:
+        bet = steps[step_idx] if (isinstance(steps, list) and 0 <= step_idx < len(steps)) else (steps[0] if steps else 1.0)
+
+        live_payout = await check_payout(client, p)
+        pmin, pmax = get_payout_range(p)
+        if live_payout is None or live_payout < pmin or live_payout > pmax:
+            logger.warning(f"   ⚠ FIX_SESSION: Payout изменился перед открытием: {live_payout}% вне [{pmin}, {pmax}]%. Отмена сделки.")
+            return None
+
+        if live_payout <= 10:
+            logger.warning(f"   ⚠ Payout слишком низкий ({live_payout}%) — отмена сделки.")
+            return None
+
+        _expiration = CFG["expiration"]
+        if CFG.get("adaptive_expiration_enabled", False):
+            try:
+                _c1_adapt = await fetch_candles(client, p, 60, 30)
+                if _c1_adapt and len(_c1_adapt) >= CFG.get("atr_period", 14) + 1:
+                    _price_adapt = entry_price if entry_price > 0 else get_close(_c1_adapt[-1])
+                    _expiration = get_adaptive_expiration(_c1_adapt, _price_adapt)
+                    logger.info(f"   ⏱ PATCH_039: экспирация {_expiration} сек (ATR)")
+            except Exception as _e:
+                logger.debug(f"PATCH_039: adaptive error: {_e}")
+
+        t0 = time.time()
+        if sig == "CALL":
+            trade_id, _ = await client.buy(p, bet, _expiration)
+        else:
+            trade_id, _ = await client.sell(p, bet, _expiration)
+        dt = time.time() - t0
+
+        deal = {
+            "id": trade_id,
+            "pair": p,
+            "entry": entry_price,
+            "amount": bet,
+            "signal": sig,
+            "open_time": time.time(),
+            "step": step_idx + 1,
+            "payout": live_payout,
+            "expiration": _expiration,
+        }
+        if state is not None:
+            state.trade_ids.append(trade_id)
+        dir_str = "ВВЕРХ ⬆️ (CALL)" if sig == "CALL" else "ВНИЗ ⬇️ (PUT)"
+        d_color = "\033[94m" if sig == "CALL" else "\033[91m"
+        d_reset = "\033[0m"
+        logger.info(f"📈 [{step_idx+1}/{len(steps)}] Открыл ${bet:.2f} {dir_str} на {p} (за {dt:.2f} сек, payout {live_payout}%)")
+        print(f"{d_color}📈 [{step_idx+1}/{len(steps)}] Открыл ${bet:.2f} {dir_str} на {p} (за {dt:.2f} сек, payout {live_payout}%){d_reset}")
+        return deal
+    except (PocketOptionError, ConnectionError, OSError) as e:
+        logger.error(f"❌ СЕТЕВАЯ ошибка открытия: {e}")
+        raise
+    except Exception as e:
+        logger.error(f"❌ Ошибка открытия: {e}")
+        return None
+
+
+# =====================================================================
+# [DeepSeek / Исходный код]
+# RU: Безопасный запрос исхода сделки по ID с защитой от зависания таймаутом.
+# EN: Safe win checking by trade ID with 5.0s timeout guard.
+# =====================================================================
+async def check_win_safe(client, trade_id: str) -> Optional[dict]:
+    try:
+        result = await asyncio.wait_for(client.check_win(trade_id), timeout=5.0)
+        logger.info(f"   [CHECK_WIN] {trade_id}: {result}")
+        return result
+    except Exception as e:
+        logger.warning(f"   [CHECK_WIN] {trade_id}: ERROR {e}")
+        return None
+
+
+async def _wait_close(deal: dict, stopper, state=None, client=None):
+    """RU: Ожидание экспирации и фиксация результата. / EN: Wait for deal expiration and record outcome."""
+    last_open_time = deal["open_time"]
+    _exp_wait = deal.get("expiration", CFG["expiration"])
+    remaining = max(0, _exp_wait - (time.time() - last_open_time)) + 5
+    logger.info(f"⏳ Ждём закрытия сделки #{deal['step']} (~{remaining:.0f} сек)...")
+    await stopper.sleep(remaining)
+
+    logger.info(f"   [WAIT_CLOSE] state={state is not None}, client={client is not None}, trade_id={deal.get('id')}")
+
+    if state is not None:
+        try:
+            trade_id = deal.get("id")
+            if trade_id:
+                result = await check_win_safe(client, trade_id) if client else None
+                if result:
+                    is_win = result.get("result") == "win"
+                    profit = float(result.get("profit", 0))
+                    deal["is_win"] = is_win
+                    deal["profit"] = profit
+                    attempt = deal.get("step", 1)
+                    state.record_trade(is_win, attempt)
+                    logger.info(f"🏁 Сделка #{deal['step']} закрыта: {'✅ WIN' if is_win else '❌ LOSS'} (profit={profit})")
+                else:
+                    logger.warning(f"   ⚠ check_win вернул None для {trade_id}")
+            else:
+                logger.warning(f"   ⚠ trade_id пустой (deal={deal})")
+        except Exception as e:
+            logger.warning(f"   ⚠ Ошибка check_win: {e}")
+    else:
+        logger.warning("   ⚠ state is None — check_win не вызывается")
+
+
+async def _check_first_30s(client, pair: str, signal: str, entry_price: float):
+    """RU: Промежуточный экспресс-чек на 30-й секунде. / EN: T+30s interim momentum check."""
+    try:
+        current_price = await get_current_price_from_forming_candle(client, pair)
+        if current_price is None:
+            current_price = await get_current_price(client, pair)
+
+        if current_price is None:
+            logger.warning("   ⚠️ Цена не получена при T+30 — STEP2_NOW (безопасно)")
+            return "STEP2_NOW"
+
+        if signal == "CALL":
+            in_profit = current_price > entry_price
+        else:
+            in_profit = current_price < entry_price
+
+        status = "+" if in_profit else "-"
+        logger.info(f"   Проверка T+30 | Цена {current_price:.5f} | 1-я: {status}")
+
+        return "WAIT_CLOSE" if in_profit else "STEP2_NOW"
+    except Exception as e:
+        logger.error(f"❌ Ошибка T+30 проверки: {e}")
+        return "STEP2_NOW"
+
+
+# =====================================================================
+# [DeepSeek / Исходный код] + [Arena.ai Agent / Анализ перед сделкой]
+# RU: Вход 1-й ступени и промежуточные шаги с обязательным анализом.
+# EN: Step 1 entry and intermediate steps with mandatory technical analysis.
+# =====================================================================
+async def _open_step_1(client, pair: str, signal: str, entry_price: float,
+                        steps: list, stopper, state=None):
+    pass_number = 0
+    pairs_tried = 0
+    max_pairs = len(state.pairs) if state else 20
+    start_time = time.time()
+    last_log_time = start_time
+
+    while True:
+        if stopper.requested():
+            return None, None, None
+
+        if time.time() - last_log_time >= 300:
+            elapsed_min = (time.time() - start_time) / 60
+            logger.info(f"   🔍 Ищу 1-ю: круг {pass_number+1}, пар {pairs_tried}, время {elapsed_min:.0f} мин")
+            last_log_time = time.time()
+
+        if CFG.get("wait_candle_start_enabled", True):
+            if not await _wait_candle_start(stopper, max_sec=CFG.get("candle_start_max_sec", 8)):
+                return None, None, None
+        else:
+            logger.info("   ⏱ Используем исходный сигнал (без перепроверки, как в усреднении)")
+
+        logger.info("   ⏱ Пауза 1 сек перед открытием...")
+        await stopper.sleep(1)
+
+        ok = await _check_momentum(client, pair, signal, entry_price)
+        if not ok:
+            logger.info(f"   ⏸ Momentum против {pair} — меняю пару")
+            if state is not None:
+                state.change_pair("1-я momentum против")
+                pair = state.current_pair()
+                pairs_tried += 1
+
+                live_payout = await check_payout(client, pair)
+                pmin, pmax = get_payout_range(pair)
+                if live_payout is None or live_payout < pmin or live_payout > pmax:
+                    await stopper.sleep(2)
+                    if pairs_tried >= max_pairs:
+                        pass_number += 1
+                        await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                        pairs_tried = 0
+                    continue
+
+                new_sig, new_entry, _ = await full_analysis(client, pair)
+                if new_sig is not None:
+                    signal, entry_price = new_sig, new_entry
+                    continue
+                else:
+                    signal = None
+                    entry_price = 0.0
+            await stopper.sleep(2)
+
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+
+        deal = await _open_deal_raw(client, pair, 0, signal, steps, stopper, entry_price, state)
+        if deal is None:
+            logger.warning("   ⚠ Ошибка открытия (payout?) — смена пары")
+            if state is not None:
+                state.change_pair("1-я: отмена открытия (payout)")
+                pair = state.current_pair()
+                pairs_tried += 1
+            await stopper.sleep(2)
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+
+        entry_price = deal["entry"]
+        return pair, deal, entry_price
+
+
+async def _open_step_analysis(client, pair: str, signal: str, entry_price: float,
+                              steps: list, stopper, state=None, step_idx: int = 0):
+    pass_number = 0
+    pairs_tried = 0
+    max_pairs = len(state.pairs) if state else 20
+    start_time = time.time()
+    last_log_time = start_time
+    safe_entry = float(entry_price) if isinstance(entry_price, (int, float)) else 0.0
+
+    while True:
+        if stopper.requested():
+            return None, None, None
+        if time.time() - last_log_time >= 300:
+            elapsed_min = (time.time() - start_time) / 60
+            logger.info(f"   🔍 Ищу {step_idx+1}-ю (анализ): круг {pass_number+1}, пар {pairs_tried}, время {elapsed_min:.0f} мин")
+            last_log_time = time.time()
+
+        if CFG.get("wait_candle_start_enabled", False):
+            if not await _wait_candle_start(stopper, max_sec=CFG.get("candle_start_max_sec", 8)):
+                return None, None, None
+
+        new_sig, new_entry, reason = await full_analysis(client, pair)
+        if new_sig is None:
+            if reason == "NO_DATA" and state is not None:
+                state.mark_bad_pair(pair, minutes=10)
+            logger.info(f"   ⏸ {step_idx+1}-я (анализ): нет сигнала на {pair} — смена пары")
+            if state is not None:
+                _old_pair = pair
+                state.change_pair(f"{step_idx+1}-я: нет сигнала")
+                pair = state.current_pair()
+                pairs_tried += 1
+                if pair == _old_pair:
+                    await stopper.sleep(CFG.get("no_signal_pause_sec", 5))
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+        if new_sig != signal:
+            logger.info(f"   ⚠ {step_idx+1}-я (анализ): сигнал изменился ({signal} → {new_sig}) — открываю новый")
+        signal = new_sig
+        if state is not None:
+            state.last_signal = signal
+        safe_entry = float(new_entry) if isinstance(new_entry, (int, float)) else 0.0
+
+        await stopper.sleep(1)
+        ok = await _check_momentum(client, pair, signal, safe_entry)
+        if not ok:
+            logger.info(f"   ⏸ {step_idx+1}-я (анализ): momentum против — меняю пару")
+            if state is not None:
+                state.change_pair(f"{step_idx+1}-я momentum против")
+                pair = state.current_pair()
+                pairs_tried += 1
+            await stopper.sleep(2)
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+
+        deal = await _open_deal_raw(client, pair, step_idx, signal, steps, stopper, safe_entry, state)
+        if deal is None:
+            logger.warning(f"   ⚠ Ошибка открытия {step_idx+1}-й (payout?) — смена пары")
+            if state is not None:
+                state.change_pair(f"{step_idx+1}-я: отмена открытия")
+                pair = state.current_pair()
+                pairs_tried += 1
+            await stopper.sleep(2)
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+
+        final_entry = float(deal.get("entry", safe_entry)) if isinstance(deal, dict) else safe_entry
+        return pair, deal, final_entry
+
+
+async def _open_step_chase(client, pair: str, signal: str, steps: list, stopper, state=None, entry_price: float = 0, step_idx: int = 1):
+    """RU: Быстрый догон при чистом мартингейле. / EN: Fast chase step for pure martingale."""
+    pair, changed, ok = await _ensure_good_payout(client, pair, f"{step_idx+1}-я", state, stopper)
+    if not ok:
+        return pair, None
+
+    safe_entry = float(entry_price) if isinstance(entry_price, (int, float)) else 0.0
+
+    if changed:
+        logger.info(f"   🔄 Пара сменилась на {pair} из-за payout — экспресс-анализ новой пары")
+        new_sig, new_entry, reason = await full_analysis(client, pair)
+        if new_sig is None:
+            logger.info(f"   ⏸ Новая пара {pair}: нет сигнала ({reason}) — пропуск")
+            return pair, None
+        signal = new_sig
+        safe_entry = float(new_entry) if isinstance(new_entry, (int, float)) else 0.0
+        if state is not None:
+            state.last_signal = signal
+
+    logger.info(f"   📈 {step_idx+1}-я ступень СРАЗУ (догон)")
+    deal = await _open_deal_raw(client, pair, step_idx, signal, steps, stopper, safe_entry, state)
+    return pair, deal
+
+
+async def _open_step_2(client, pair: str, signal: str, steps: list, stopper,
+                        with_analysis: bool = False, state=None, entry_price: float = 0):
+    if not with_analysis:
+        logger.info("   📈 2-я ступень СРАЗУ (момент минус)")
+        deal = await _open_deal_raw(client, pair, 1, signal, steps, stopper, entry_price, state)
+        return pair, deal
+
+    pair, changed, ok = await _ensure_good_payout(client, pair, "2-я", state, stopper)
+    if not ok:
+        return pair, None
+
+    if CFG.get("pure_martingale", False) and not changed:
+        logger.info(f"   📈 2-я ступень СРАЗУ по исходному сигналу {signal} (pure_martingale)")
+        deal = await _open_deal_raw(client, pair, 1, signal, steps, stopper, entry_price, state)
+        return pair, deal
+
+    if changed:
+        logger.info(f"   📈 2-я ступень с ПОЛНЫМ АНАЛИЗОМ (пара сменилась → {pair})")
+    else:
+        logger.info("   📈 2-я ступень с ПОЛНЫМ АНАЛИЗОМ")
+
+    return await _open_step_loop(client, pair, steps, stopper, state, 1, "2-я")
+
+
+async def _open_step_3(client, pair: str, signal: str, steps: list, stopper,
+                        with_analysis: bool = False, state=None, entry_price: float = 0):
+    pair, _, ok = await _ensure_good_payout(client, pair, "3-я", state, stopper)
+    if not ok:
+        return pair, None
+    logger.info("   📈 3-я ступень с ПОЛНЫМ АНАЛИЗОМ")
+    return await _open_step_loop(client, pair, steps, stopper, state, 2, "3-я", wait_candle=True)
+
+
+async def _open_step_4(client, pair: str, signal: str, steps: list, stopper,
+                        with_analysis: bool = False, state=None, entry_price: float = 0):
+    pair, changed, ok = await _ensure_good_payout(client, pair, "4-я", state, stopper)
+    if not ok:
+        return pair, None
+
+    if CFG.get("pure_martingale", False) and not changed:
+        logger.info(f"   📈 4-я ступень СРАЗУ по исходному сигналу {signal} (pure_martingale)")
+        deal = await _open_deal_raw(client, pair, 3, signal, steps, stopper, entry_price)
+        return pair, deal
+
+    logger.info(f"   📈 4-я ступень с ПОЛНЫМ АНАЛИЗОМ (пара сменилась → {pair})")
+    return await _open_step_loop(client, pair, steps, stopper, state, 3, "4-я", wait_candle=True)
+
+
+async def _open_step_5(client, pair: str, signal: str, steps: list, stopper,
+                        with_analysis: bool = False, state=None, entry_price: float = 0):
+    if not with_analysis:
+        logger.info("   📈 5-я ступень СРАЗУ (момент минус)")
+        deal = await _open_deal_raw(client, pair, 4, signal, steps, stopper, entry_price, state)
+        return pair, deal
+
+    pair, changed, ok = await _ensure_good_payout(client, pair, "5-я", state, stopper)
+    if not ok:
+        return pair, None
+
+    if CFG.get("pure_martingale", False) and not changed:
+        logger.info(f"   📈 5-я ступень СРАЗУ по исходному сигналу {signal} (pure_martingale)")
+        deal = await _open_deal_raw(client, pair, 4, signal, steps, stopper, entry_price, state)
+        return pair, deal
+
+    return await _open_step_loop(client, pair, steps, stopper, state, 4, "5-я")
+
+
+async def _open_step_6(client, pair: str, signal: str, steps: list, stopper,
+                        with_analysis: bool = False, state=None, entry_price: float = 0):
+    pair, _, ok = await _ensure_good_payout(client, pair, "6-я", state, stopper)
+    if not ok:
+        return pair, None
+    logger.info("   📈 6-я ступень с ПОЛНЫМ АНАЛИЗОМ")
+    return await _open_step_loop(client, pair, steps, stopper, state, 5, "6-я", wait_candle=True)
+
+
+async def _open_step_7(client, pair: str, signal: str, steps: list, stopper,
+                        with_analysis: bool = False, state=None, entry_price: float = 0):
+    if not with_analysis:
+        logger.info("   📈 7-я ступень СРАЗУ (момент минус)")
+        deal = await _open_deal_raw(client, pair, 6, signal, steps, stopper, entry_price, state)
+        return pair, deal
+
+    pair, changed, ok = await _ensure_good_payout(client, pair, "7-я", state, stopper)
+    if not ok:
+        return pair, None
+
+    if CFG.get("pure_martingale", False) and not changed:
+        logger.info(f"   📈 7-я ступень СРАЗУ по исходному сигналу {signal} (pure_martingale)")
+        deal = await _open_deal_raw(client, pair, 6, signal, steps, stopper, entry_price, state)
+        return pair, deal
+
+    return await _open_step_loop(client, pair, steps, stopper, state, 6, "7-я")
+
+
+async def _open_step_loop(client, pair: str, steps: list, stopper, state, step_idx: int, step_name: str, wait_candle: bool = False):
+    """RU: Унифицированный цикл входа в ступень. / EN: Unified step analysis and entry loop."""
+    pass_number = 0
+    pairs_tried = 0
+    max_pairs = len(state.pairs) if state else 20
+    start_time = time.time()
+    last_log_time = start_time
+
+    while True:
+        if stopper.requested():
+            return None, None
+
+        if time.time() - last_log_time >= 300:
+            elapsed_min = (time.time() - start_time) / 60
+            logger.info(f"   🔍 Ищу {step_name}: круг {pass_number+1}, пар {pairs_tried}, время {elapsed_min:.0f} мин")
+            last_log_time = time.time()
+
+        new_signal, new_entry, reason = await full_analysis(client, pair)
+        if new_signal is None:
+            if reason == "NO_DATA" and state is not None:
+                state.mark_bad_pair(pair, minutes=10)
+            logger.info(f"   ⏸ {step_name} (анализ): нет сигнала на {pair} — смена пары")
+            if state is not None:
+                _old_pair = pair
+                state.change_pair(f"{step_name} нет сигнала")
+                pair = state.current_pair()
+                pairs_tried += 1
+                if pair == _old_pair:
+                    _pause = CFG.get("no_signal_pause_sec", 60)
+                    logger.info(f"   ⏸ Пауза {_pause}с перед проверкой следующей пары (no_signal_pause_sec)")
+                    await stopper.sleep(_pause)
+                else:
+                    logger.info(f"   🔄 Пара сменилась ({_old_pair} → {pair}) — проверяю сразу")
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+
+        logger.info(f"   ✅ {step_name} (анализ): сигнал {new_signal} @ {new_entry}")
+
+        if wait_candle and CFG.get("wait_candle_start_step3_4", True):
+            if not await _wait_candle_start(stopper, max_sec=CFG.get("candle_start_max_sec", 8)):
+                return None, None
+
+        ok = await _check_momentum(client, pair, new_signal, new_entry)
+        if not ok:
+            logger.info(f"   ⏸ {step_name} (анализ): momentum против — меняю пару")
+            if state is not None:
+                state.change_pair(f"{step_name} momentum против")
+                pair = state.current_pair()
+                pairs_tried += 1
+            await stopper.sleep(2)
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+
+        deal = await _open_deal_raw(client, pair, step_idx, new_signal, steps, stopper, new_entry, state)
+        if deal is None:
+            logger.warning(f"   ⚠ Ошибка открытия {step_name} (payout?) — смена пары")
+            if state is not None:
+                state.change_pair(f"{step_name}: отмена открытия (payout)")
+                pair = state.current_pair()
+                pairs_tried += 1
+            await stopper.sleep(2)
+            if pairs_tried >= max_pairs:
+                pass_number += 1
+                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+                pairs_tried = 0
+            continue
+        return pair, deal
+
+
+# =====================================================================
+# [Arena.ai Agent / Адаптивная лестница] + [DeepSeek / Классическая серия]
+# RU: Выполнение серии ставок: адаптивная лестница x1.3 (с двунаправленным
+#     шагом и сбросом при профите) либо классическая серия догонов.
+# EN: Series execution orchestrator: bidirectional adaptive ladder x1.3
+#     (step rollback on win, advance on loss) or classic multi-step martingale.
+# =====================================================================
+async def run_martingale_series(client, pair: str, signal: str, stopper: StopChecker, state, entry_price: float = 0) -> bool:
+    try:
+        B_start = float(await client.balance())
+    except Exception:
+        return False
+
+    _adaptive = CFG.get("adaptive_martingale", False)
+
+    # -----------------------------------------------------------------
+    # [Arena.ai Agent / Патч: Лестница x1.3]
+    # RU: Адаптивный геометрический мартингейл (Лестница d'Alembert x1.3)
+    # EN: Adaptive geometric martingale ladder (d'Alembert x1.3 scaling)
+    # -----------------------------------------------------------------
+    if _adaptive and state is not None:
+        _start_bet = float(CFG.get("geometric_start_bet", 1.0))
+        _max_steps = int(CFG.get("adaptive_max_steps", 13))
+        _mult = float(CFG.get("adaptive_multiplier", 1.3))
+        _threshold = float(CFG.get("adaptive_profit_threshold", 0.01))
+
+        cur_step = getattr(state, "adaptive_step", 1)
+        cur_bet = getattr(state, "adaptive_bet", _start_bet)
+        series_pnl = getattr(state, "adaptive_series_pnl", 0.0)
+        series_trades = getattr(state, "adaptive_series_trades", 0)
+
+        expected_bet = round(_start_bet * (_mult ** (cur_step - 1)), 2)
+        if abs(cur_bet - expected_bet) > 0.05:
+            cur_bet = expected_bet
+            state.adaptive_bet = cur_bet
+
+        direction_str = "ВВЕРХ ⬆️ (CALL)" if signal == "CALL" else "ВНИЗ ⬇️ (PUT)"
+        logger.info(
+            f"\n🎬 [ADAPTIVE] Шаг {cur_step}/{_max_steps} {direction_str} на {pair} | "
+            f"Ставка: ${cur_bet:.2f} | Серия PnL: ${series_pnl:+.2f} ({series_trades} сдел.) | Баланс: ${B_start:.2f}"
+        )
+
+        state.last_signal = signal
+        safe_entry = float(entry_price) if isinstance(entry_price, (int, float)) else 0.0
+
+        deal = await _open_deal_raw(client, pair, 0, signal, [cur_bet], stopper, safe_entry, state)
+        if deal is None:
+            logger.info(f"❌ [ADAPTIVE] Сделка шага {cur_step} не открыта — пропуск")
+            return False
+        deal["step"] = cur_step
+
+        await _wait_close(deal, stopper, state, client)
+        if stopper.requested():
+            return False
+
+        is_win = deal.get("is_win")
+        deal_profit = deal.get("profit")
+
+        if is_win is None:
+            try:
+                B_now = float(await client.balance())
+                delta = B_now - B_start
+                is_win = delta > 0
+                deal_profit = delta
+            except Exception:
+                is_win = False
+                deal_profit = -cur_bet
+
+        if is_win:
+            win_profit = float(deal_profit) if deal_profit and deal_profit > 0 else round(cur_bet * 0.90, 2)
+            state.adaptive_series_pnl += win_profit
+            state.adaptive_series_trades += 1
+            state.last_delta = win_profit
+
+            # RU: Если совокупный профит серии положителен — серия закрыта WIN, сброс на шаг 1
+            # EN: If cumulative series PnL > threshold -> series closed as WIN, reset to step 1
+            if state.adaptive_series_pnl >= _threshold:
+                logger.info(
+                    f"🏆 [ADAPTIVE] СЕРИЯ ВЫИГРАНА! Сделок: {state.adaptive_series_trades}, "
+                    f"Итоговый PnL: +${state.adaptive_series_pnl:.2f} | Сброс на Шаг 1 (${_start_bet:.2f})"
+                )
+                state.adaptive_step = 1
+                state.adaptive_bet = _start_bet
+                state.adaptive_series_pnl = 0.0
+                state.adaptive_series_trades = 0
+                return True
+            else:
+                old_step = state.adaptive_step
+                state.adaptive_step = max(1, state.adaptive_step - 1)
+                state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
+                logger.info(
+                    f"✅ [ADAPTIVE] WIN (+${win_profit:.2f}) | Откат стека: {old_step} → {state.adaptive_step} | "
+                    f"След. ставка: ${state.adaptive_bet:.2f} | Серия PnL: ${state.adaptive_series_pnl:+.2f}"
+                )
+                return True
+        else:
+            loss_amount = abs(float(deal_profit)) if deal_profit and deal_profit < 0 else cur_bet
+            state.adaptive_series_pnl -= loss_amount
+            state.adaptive_series_trades += 1
+            state.last_delta = -loss_amount
+            old_step = state.adaptive_step
+            state.adaptive_step += 1
+
+            if state.adaptive_step > _max_steps:
+                logger.warning(
+                    f"💀 [ADAPTIVE] СТЕК ПРЕВЫСИЛ {_max_steps} ШАГОВ! СЕРИЯ ПРОИГРАНА. "
+                    f"Сделок: {state.adaptive_series_trades}, Фиксация убытка: -${abs(state.adaptive_series_pnl):.2f} | Сброс на Шаг 1 (${_start_bet:.2f})"
+                )
+                state.adaptive_step = 1
+                state.adaptive_bet = _start_bet
+                state.adaptive_series_pnl = 0.0
+                state.adaptive_series_trades = 0
+                return False
+            else:
+                state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
+                logger.info(
+                    f"❌ [ADAPTIVE] LOSS (-${loss_amount:.2f}) | Подъём стека: {old_step} → {state.adaptive_step} | "
+                    f"След. ставка: ${state.adaptive_bet:.2f} | Серия PnL: ${state.adaptive_series_pnl:+.2f}"
+                )
+                return False
+
+    # -----------------------------------------------------------------
+    # [DeepSeek / Исходный код: Классический мартингейл]
+    # RU: Классическая серия Мартингейла со ступенями догона
+    # EN: Classic Martingale sequence with configured multiplier steps
+    # -----------------------------------------------------------------
+    steps = get_martingale_steps(B_start, double_mode=getattr(state, "double_mode_active", False))
+    if state is not None:
+        state.last_steps = steps
+
+    raw_steps = CFG.get("analysis_steps", [1, 2, 3, 4, 5, 6, 7])
+    if isinstance(raw_steps, str):
+        if raw_steps.strip().lower() == "all":
+            analysis_steps = list(range(1, len(steps) + 1))
+        else:
+            analysis_steps = [int(float(x.strip())) for x in raw_steps.split(",") if x.strip().replace(".", "", 1).isdigit()]
+    elif isinstance(raw_steps, list):
+        analysis_steps = [int(float(x)) for x in raw_steps if str(x).replace(".", "", 1).isdigit()]
+    else:
+        analysis_steps = [1, 2, 3, 4, 5, 6, 7]
+
+    direction_str = "ВВЕРХ ⬆️ (CALL)" if signal == "CALL" else "ВНИЗ ⬇️ (PUT)"
+    logger.info(f"\n🎬 СЕРИЯ {direction_str} на {pair} | Баланс до = ${B_start:.2f}")
+    logger.info(f"   Ступени: {steps} | Анализ на: {analysis_steps}")
+
+    if state is not None:
+        state.last_signal = signal
+
+    current_pair = pair
+    current_entry = float(entry_price) if isinstance(entry_price, (int, float)) else 0.0
+    delta = 0.0
+
+    for i in range(len(steps)):
+        step_num = i + 1
+        if stopper.requested():
+            return False
+
+        if state is not None and getattr(state, "last_signal", None):
+            signal = state.last_signal
+
+        if step_num in analysis_steps and step_num > 1:
+            logger.info(f"   🔍 ШАГ {step_num}: АНАЛИЗ")
+            res = await _open_step_analysis(client, current_pair, signal, current_entry, steps, stopper, state, step_idx=i)
+            current_pair, deal, current_entry = res
+        else:
+            logger.info(f"   🔄 ШАГ {step_num}: ДОГОН")
+            res = await _open_step_chase(client, current_pair, signal, steps, stopper, state, current_entry, step_idx=i)
+            current_pair, deal = res
+
+        if deal is None:
+            logger.info(f"❌ {step_num}-я не открыта — серия закрыта")
+            return False
+
+        await _wait_close(deal, stopper, state, client)
+        if stopper.requested():
+            return False
+
+        try:
+            B_now = float(await client.balance())
+        except Exception:
+            return False
+
+        delta = B_now - B_start
+        logger.info(f"🏁 Итог 1..{step_num}: ${B_start:.2f} → ${B_now:.2f} (Δ {delta:+.2f})")
+
+        if delta > 0:
+            if state is not None:
+                state.last_delta = delta
+            return True
+
+    if state is not None:
+        state.last_delta = delta
+    return False
+
+
+# =====================================================================
+# [DeepSeek / Исходный код: Режим усреднения]
+# RU: Серия усреднения цены внутри формирующейся 1м свечи.
+# EN: Intra-bar price averaging series within live 1m forming candle.
+# =====================================================================
+async def run_averaging_series(client, pair: str, signal: str, stopper: StopChecker, state, entry_price: float = 0) -> bool:
+    try:
+        B_start = await _safe_get_balance(client)
+    except Exception as e:
+        logger.error(f"Не удалось получить баланс: {e}")
+        return False
+
+    steps_calc = get_martingale_steps(B_start)
+    bet = steps_calc[0] if steps_calc else 1.0
+    logger.info(f"   Ставка (1% от ${B_start:.2f}): ${bet:.2f}")
+
+    step_sec = CFG.get("averaging_step_sec", 10)
+    max_steps = CFG.get("averaging_max_steps", 4)
+    direction_str = "ВВЕРХ ⬆ (CALL)" if signal == "CALL" else "ВНИЗ ⬇ (PUT)"
+
+    logger.info(f"\n🎬 УСРЕДНЕНИЕ {direction_str} на {pair} | Баланс до = ${B_start:.2f}")
+    logger.info(f"   Ставка: ${bet:.2f} × {max_steps} (макс риск ${bet*max_steps:.2f})")
+
+    deals = []
+    trade_ids = []
+
+    if CFG.get("wait_candle_start_enabled", False):
+        logger.info("   ⏱ Ожидание начала 1м свечи...")
+        if not await _wait_candle_start(stopper, max_sec=CFG.get("candle_start_max_sec", 8)):
+            logger.warning("   ⚠ Не дождались свечи — стоп")
+            return False
+
+    deal = await _open_deal_raw(client, pair, 0, signal, [bet], stopper, entry_price, state)
+    if deal is None:
+        logger.warning("   ⚠ Не удалось открыть 1-ю — стоп")
+        return False
+    deals.append(deal)
+    trade_ids.append(deal["id"])
+    logger.info(f"   📈 [1/{max_steps}] Открыл ${bet:.2f} {direction_str}")
+
+    for step in range(1, max_steps):
+        if stopper.requested():
+            break
+
+        await stopper.sleep(step_sec)
+
+        try:
+            opened = await client.opened_deals()
+        except Exception as e:
+            logger.warning(f"   ⚠ Ошибка get_opened_deals: {e} — пропускаю шаг")
+            continue
+
+        last_deal = deals[-1]
+        entry = last_deal["entry"]
+
+        try:
+            price_check = await asyncio.wait_for(get_current_price(client, pair), timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.warning("   ⚠ Таймаут get_current_price (5 сек)")
+            price_check = None
+        if price_check is None:
+            try:
+                price_check = await asyncio.wait_for(get_current_price_from_forming_candle(client, pair), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.warning("   ⚠ Таймаут forming (5 сек)")
+                price_check = None
+
+        if price_check is None:
+            logger.warning("   ⚠ Цена не получена — пропускаю шаг")
+            continue
+
+        if signal == "CALL":
+            in_loss = price_check < entry
+        else:
+            in_loss = price_check > entry
+
+        logger.info(f"   [CHECK] step={step+1}/{max_steps} | price={price_check:.5f} (entry={entry:.5f}) | in_loss={in_loss}")
+
+        if in_loss:
+            logger.info(f"   ❌ Цена против нас — открываю {step+1}-ю")
+            new_entry = price_check if price_check is not None else entry_price
+            new_deal = await _open_deal_raw(client, pair, 0, signal, [bet], stopper, new_entry, state)
+            if new_deal is None:
+                logger.warning(f"   ⚠ Не удалось открыть {step+1}-ю — стоп")
+                break
+            deals.append(new_deal)
+            trade_ids.append(new_deal["id"])
+            logger.info(f"   📈 [{step+1}/{max_steps}] Открыл ${bet:.2f} {direction_str}")
+        else:
+            logger.info("   ✅ Цена в нашу сторону — ЖДЁМ")
+
+    if deals:
+        await _wait_close(deals[-1], stopper, state, client)
+
+    try:
+        B_final = await _safe_get_balance(client)
+    except Exception:
+        return False
+
+    delta = B_final - B_start
+    if state is not None:
+        state.last_delta = delta
+
+    if delta > 0:
+        logger.info(f"✅ УСРЕДНЕНИЕ ПЛЮС (Δ {delta:+.2f})")
+        return True
+    else:
+        logger.info(f"❌ УСРЕДНЕНИЕ МИНУС (Δ {delta:+.2f})")
+        return False

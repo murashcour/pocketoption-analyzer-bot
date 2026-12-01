@@ -1,219 +1,184 @@
-# PocketOption Analyzer Bot
-
-[Russian](README.md) | [English](README.en.md)
-
-Automated trading bot for PocketOption (demo/live account).
-Analyzes OTC and Real currency pairs, generates signals, and trades
-using a martingale strategy within each series.
-
-## Important
-
-**This project was built with DeepSeek AI assistance** (deepseek.com).
-
-Architecture, strategy logic, and code were developed through
-conversations with an AI assistant. All strategy decisions were made
-by the project owner; AI helped with implementation, debugging,
-and documentation.
-
-**The bot is intended for DEMO accounts.** Use on a live account
-at your own risk. The author is not responsible for financial losses.
-
-## Features
-
-- 📊 Multi-timeframe analysis: 1m + 5m + 15m
-- 🎯 Indicators: SMA14, EMA20, EMA50, RSI14
-- 📈 Filters: S/R levels, ATR (volatility), candlestick patterns
-- 🌍 Real pairs (Currency / Forex): OTC + real currency pairs
-- 💰 Martingale: up to 4 steps (1% -> 2% -> 4% -> 8%)
-- 🔄 Pair rotation: switch on skips or losing series
-- 💹 Payout filter: OTC [90, 95]%, Real [85, 92]%
-- 🔍 Payout check before steps 2/3/4: if payout drops — change pair
-- ⚡ Step 2 chase (`pure_martingale`): by original signal, 0 sec
-- 🛡 Drawdown protection: STOP at -30% (1 drawdown, no pause)
-- 🛑 Pause after 4 consecutive losses: 30 minutes
-- 📰 Pause on important news (TradingView Calendar)
-- ⏱ Auto-stop after 24 hours
-- ⚙️ Interactive menu: 30+ settings
-- 🖥️ Runs in screen: survives SSH disconnection
-- 🎮 Manual analyzer mode (`--show-only` / `--confirm`)
-
-## Requirements
-
-- **Debian-based server:**
-  - Ubuntu 24.04.5 LTS (recommended, tested)
-  - Debian 12+ (compatible)
-- Python 3.10+
-- PocketOption account (demo or live)
-- SSID token (obtained via browser, lives 6-12 hours)
-- **VDS in a recommended country** (see [docs/SETUP.en.md](docs/SETUP.en.md)).
-  **Not Russia:** PocketOption blocks IP from RU (sanctions).
-  Need Hong Kong, Turkey, Kazakhstan, Thailand, Serbia.
-
-## Installation
-
-Clone repository:
-
-    git clone https://github.com/murashcour/pocketoption-analyzer-bot.git
-    cd pocketoption-analyzer-bot
-
-Create virtual environment:
-
-    python3 -m venv venv
-    source venv/bin/activate
-
-Install dependencies:
-
-    pip install -r requirements.txt
-
-Get SSID (see docs/SSID.en.md) and save:
-
-    echo '42["auth",{...}]' > ~/.po_ssid
-    chmod 600 ~/.po_ssid
-
-## Run
-
-Run in screen (survives SSH disconnect):
-
-    ./run.sh
-
-Or manually:
-
-    screen -S bot
-    source venv/bin/activate
-    export PO_SSID="$(cat ~/.po_ssid)"
-    python analyzer_bot.py
-
-On startup, the bot shows an interactive menu:
-
-    CURRENT SETTINGS
-    [1]  expiration = 60
-    ...
-    Number — change
-    Enter — start trading
-    r — reset to defaults
-    q — exit
-
-**Important:** after `./run.sh`, attach to screen (`screen -d -r bot`) and press **Enter**.
-Otherwise the bot waits for input in the menu.
-
-Detach from screen without stopping the bot: **Ctrl+A**, then **D**.
-**Do not press Ctrl+C** — it stops the bot.
-
-## Stop
-
-Soft (wait for the current series, up to 3-5 minutes):
-
-    ./stop.sh
-
-Hard (immediately):
-
-    pkill -9 -f "python analyzer_bot.py"
-    screen -wipe
-    rm -f stop.flag
-
-## Documentation
-
-- docs/SETUP.en.md — Server setup
-- docs/SSID.en.md — How to get SSID
-- docs/CONFIG.en.md — All settings
-- docs/TROUBLESHOOTING.en.md — Problem solving
-
-## Strategy
-
-1. **1m analysis** — RSI + 3 MAs + candlestick pattern
-2. **5m check** — RSI must match 1m direction
-3. **15m check** — RSI not in extreme zones + direction conflict
-4. **S/R levels** — do not enter near support/resistance
-5. **Volatility** — ATR14 >= 0.008%
-6. **Pair payout** — OTC [90, 95]%, Real [85, 92]%
-7. **Series** — up to 4 steps with doubling (1% -> 2% -> 4% -> 8%)
-8. **After win** — stay on pair, limit 3 skips
-9. **After loss** — switch pair, limit 2 skips
-
-### Martingale (4 steps)
-
-- **1st** — full analysis, entry at 1m candle start
-- **2nd** — chase by original signal (`pure_martingale: true`, 0 sec).
-  If payout of original pair dropped — change pair + analysis for new.
-- **3rd** — with analysis (check, may change direction/pair)
-- **4th** — with analysis (check)
-
-**Payout check** before 2/3/4: if payout out of range — change pair
-until good payout found. Series is not closed, continues on new pair.
-
-### Protection
-
-- **30% drawdown** — when balance drops 30% from reference → **STOP**
-  (1 drawdown, no pause)
-- **4 consecutive losses** — 30 min pause
-- **News** — pause 10 min before and 20 min after (High + Medium, USD/EUR/GBP/JPY)
-- **Auto-stop** — after 24 hours of work
-
-## Manual Mode (Analyzer)
-
-The bot supports manual mode for testing strategies:
-
-    # Only shows signals, does not open trades
-    python analyzer_bot.py --show-only
-
-    # Shows, asks, opens on y
-    python analyzer_bot.py --confirm
-
-**What it does:**
-- Checks pair payout
-- Runs `full_analysis` (1m + 5m + 15m + S/R + ATR)
-- Shows signal (CALL/PUT), pair, price
-- In `--confirm` — asks bet and confirmation
-
-**Commands in process:**
-- `Enter` — continue (same pair)
-- `s` — change pair
-- `q` — exit
-
-**Why:** test how the strategy works on different pairs,
-without risk of automatic series. Useful for tuning RSI thresholds,
-S/R, ATR before running in auto mode.
-
-## Configuration
-
-All settings — in `config.json` (created on first run).
-Key parameters:
-
-| Parameter | Value | Description |
-|---|---|---|
-| `martingale_steps_count` | 4 | Steps in series |
-| `pure_martingale` | true | Chase step 2 by original signal |
-| `payout_min_otc` / `max` | 90 / 95 | OTC payout (%) |
-| `payout_min_real` / `max` | 85 / 92 | Real payout (%) |
-| `max_drawdown_percent` | 30 | Drawdown for STOP (%) |
-| `drawdown_max_count` | 1 | Drawdowns until STOP |
-| `pause_after_losses` | 4 | Consecutive losses until pause |
-| `pause_after_losses_sec` | 1800 | Pause (sec) |
-| `max_runtime_hours` | 24 | Auto-stop (hours) |
-| `base_percent` | 1.0 | % of balance (at >= $100) |
-| `fixed_steps` | [1,2,4,8] | Fixed bets (at < $100) |
-
-Full list — in docs/CONFIG.en.md.
-
-## Logs
-
-    ~/Git/pocketoption-analyzer-bot/analyzer_bot.log
-
-View in real time:
-
-    tail -f analyzer_bot.log
-
-## License
-
-MIT License
-
-## Author
-
-murashcour — https://github.com/murashcour
-
-Project built with DeepSeek AI.
-
-## Disclaimer
-
-This project is not financial advice. Binary options trading
-involves high risk.
+# PocketOption Analyzer Bot & Manual Advisor
+
+[Русский](README.md) | [English](README.en.md)
+
+High-precision algorithmic trading and market analysis engine for the **PocketOption** platform (Demo and Live accounts). Supports both **fully autonomous auto-trading** and an **interactive manual terminal advisor** with live terminal signal cards, real-time Expected Value (**EV+**) calculation, drawdown protection, and an adaptive stake progression ladder.
+
+---
+
+## ⚡ Key Highlights
+
+### 1. Three Quantitative Trading Strategies
+- **⚡ Flip Core EV+** (Flagship Quantitative Strategy):
+  - Driven by the **UT Bot (Wilder ATR)** dynamic trailing stop line.
+  - **11 Smart Noise Reduction Filters**: Trailing stop slope filter, minimum candle body (doji rejection), anti-spike/shock filter, anti-chop cluster filter, relative volatility corridor, EMA trend filter, higher timeframe (HTF) trend confirmation, signal cooldown, and stochastic zones.
+  - **Re-Entry Pullback**: Trend continuation re-entries on verified pullbacks to the trailing line within an established impulse.
+  - **EV+ Quantitative Analytics**: Real-time Expected Value ($EV\%$) and Break-Even Winrate ($BE\_WR$) dynamically calculated based on current broker payout rates.
+- **🎯 SR_CCI (Support/Resistance + Fractals + CCI)**:
+  - Dynamic support and resistance zones from Pivot High/Low fractals.
+  - CCI(20) overbought/oversold filtering combined with 5m EMA(50) macro trend alignment.
+- **📊 Classic Multi-TF**:
+  - Triple-timeframe validation (1m + 5m + 15m) using RSI14, SMA14, EMA20, EMA50, and candlestick confirmation.
+
+### 2. Adaptive Geometric Stake Ladder x1.3 (up to 13 steps)
+- Gentle multiplier progression **x1.3** (starting from $1.00):
+  `$1.00` → `$1.30` → `$1.69` → `$2.20` → `$2.86` → `$3.71` → ...
+- Avoids the catastrophic blowup risks of classical doubling (x2.0) while comfortably sustaining sequences up to 13 steps.
+- Built-in USD and percentage drawdown caps per step (`drawdown_mode: "usd"`).
+
+### 3. Interactive Manual Terminal Advisor (`analyzer_manual.py`)
+- Clean terminal signal card HUD featuring direction, current price, broker payout, expiration, recommended stake, and session series PnL.
+- Real-time $EV\%$ and 24h winrate metrics.
+- Scanning modes:
+  - Automatic multi-pair scanner across all OTC and Real pairs (`--auto`);
+  - Single pair scanner (`EURUSD_otc`);
+  - Live broker payout table (`--list`).
+
+### 4. Fully Autonomous Trading Bot (`analyzer_bot.py`)
+- Automated execution via PocketOption WebSocket API.
+- Integrated economic calendar filter (Investing.com / ForexFactory).
+- Operating hours scheduler (6–23 MSK) and automatic asset rotation.
+
+---
+
+## 🛠️ Project Structure
+
+```text
+├── analyzer_bot.py           # Core automated trading bot
+├── analyzer_manual.py        # Interactive CLI manual trading advisor
+├── strategy_flip_core.py     # Flip Core EV+ engine (11 smart filters, Re-Entry, EV+)
+├── strategy_sr_cci.py        # Support/Resistance + Fractals + CCI strategy
+├── strategy_classic.py       # Classic Multi-TF strategy (1m/5m/15m)
+├── strategy_orchestrator.py  # Central strategy dispatcher and router
+├── config_manager.py         # 2-level interactive CLI configuration menu (7 categories)
+├── execution_engine.py       # Trade execution engine and series progression
+├── trader_state.py           # Account state machine, steps, and drawdown tracking
+├── pairs_manager.py          # Currency pairs manager, asset rotation, and payouts
+├── market_data.py            # Real-time candles and quote streaming
+├── news_filter.py            # Macroeconomic calendar news filter
+├── indicators.py             # Technical indicator library (ATR, RSI, EMA, SMA, CCI)
+├── hud.py / hud_show.py      # Terminal HUD and live status visualization
+├── flip_core_real.py         # Historical backtester simulating PocketOption expirations
+├── smoke_test.py             # AST syntax and name resolution smoke test
+├── config.default.json       # Master default configuration file
+└── docs/                     # Full technical documentation (FLIP_CORE, CONFIG, SETUP, SSID)
+```
+
+---
+
+## 🚀 Quick Start
+
+### 1. Clone and Install
+
+```bash
+git clone https://github.com/murashcour/pocketoption-analyzer-bot.git
+cd pocketoption-analyzer-bot
+
+# Set up virtual environment
+python3 -m venv venv
+source venv/bin/activate
+
+# Install dependencies
+pip install -r requirements.txt
+```
+
+### 2. Configure PocketOption SSID
+Save your PocketOption session token to `~/.po_ssid`:
+```bash
+echo '42["auth",{"session":"...","isDemo":1,...}]' > ~/.po_ssid
+chmod 600 ~/.po_ssid
+```
+*(See [docs/SSID.en.md](docs/SSID.en.md) for step-by-step instructions).*
+
+### 3. Interactive Configuration Menu
+Launch the interactive configuration interface:
+```bash
+python analyzer_manual.py
+# or
+python analyzer_bot.py
+```
+Menu sections:
+1. `[1]` 🎯 Strategies (`FlipCore`, `SR_CCI`, `Classic`, `ALL`)
+2. `[2]` 📈 Martingale & Stake Sizing (x1.3 Ladder, up to 13 steps)
+3. `[3]` 🛡️ Risk Management (USD & % drawdown, cooldown pause)
+4. `[4]` ⏱️ Expiration & Schedule (6–23 MSK working hours)
+5. `[5]` 💱 Pairs & Payouts (Corridors, asset rotation)
+6. `[6]` 📰 News Filter
+7. `[7]` ⚡ Flip Core EV+ (11 Smart Filters, Re-Entry, EV)
+
+---
+
+## 🎮 Usage Modes
+
+### 1. Manual Advisor
+The advisor analyzes quotes in real time and prints a signal card:
+
+```text
+╔══════════════════════════════════════════════════════════╗
+║ 🎯 POCKET OPTION — TRADING SIGNAL (M1)                   ║
+╠══════════════════════════════════════════════════════════╣
+║ Pair:            EURUSD_otc   (Payout: 92%)              ║
+║ Current Price:   1.08500                                 ║
+║ Direction:       ⬆ CALL (BUY / UP)                       ║
+╠══════════════════════════════════════════════════════════╣
+║ ENTRY PARAMETERS (ENTER MANUALLY):                       ║
+║ 👉 Expiration:   1 min (60s)                             ║
+║ 👉 Stake:        $1.00 (Step 1/13, x1.3)                 ║
+╠══════════════════════════════════════════════════════════╣
+║ STRATEGY SIGNALS:                                        ║
+║   • FlipCore  : CALL ⬆ (EV: +11.4%, BE: 52.1%)          ║
+║   • SR_CCI    : CALL ⬆                                   ║
+╠══════════════════════════════════════════════════════════╣
+║ ⚠️  Open the trade manually in the PocketOption terminal. ║
+╚══════════════════════════════════════════════════════════╝
+```
+
+CLI commands:
+```bash
+# Auto-scan across all eligible pairs:
+python analyzer_manual.py --auto
+
+# Scan a single asset:
+python analyzer_manual.py EURUSD_otc
+
+# Display active broker payouts:
+python analyzer_manual.py --list
+```
+
+### 2. Autonomous Trading Bot
+To run in a background session on a server:
+```bash
+./run.sh
+```
+To gracefully stop:
+```bash
+./stop.sh
+```
+
+---
+
+## 🧪 Testing & Verification
+
+```bash
+# AST validation and module smoke test:
+python3 smoke_test.py
+
+# Run Flip Core backtester:
+python3 flip_core_real.py
+```
+
+---
+
+## 📚 Documentation
+
+- [docs/FLIP_CORE.en.md](docs/FLIP_CORE.en.md) — Comprehensive Flip Core EV+ mathematical specification.
+- [docs/CONFIG.en.md](docs/CONFIG.en.md) — Full configuration parameter guide.
+- [docs/SETUP.en.md](docs/SETUP.en.md) — Server setup guide.
+- [docs/SSID.en.md](docs/SSID.en.md) — How to obtain session token.
+- [docs/TROUBLESHOOTING.en.md](docs/TROUBLESHOOTING.en.md) — Troubleshooting common issues.
+
+---
+
+## ⚠️ Risk Disclaimer
+
+This software is developed strictly for research, testing, and educational purposes. Binary options trading involves substantial financial risk. The author assumes no responsibility for financial losses incurred through the use of this software.
