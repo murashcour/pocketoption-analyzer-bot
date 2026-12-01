@@ -117,7 +117,7 @@ def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List
             t_max = tier.get("max")
             if balance >= t_min and (t_max is None or balance < t_max):
                 if tier["base_type"] == "fixed_steps":
-                    base_steps = list(CFG["fixed_steps"])[:count]
+                    base_steps = list(CFG.get("fixed_steps", [1.0, 2.0, 4.0, 8.0]))[:count]
                 elif tier["base_type"] == "usd":
                     base = tier["base_value"]
                     base_steps = [round(base * (2 ** i), 2) for i in range(count)]
@@ -130,15 +130,15 @@ def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List
 
     if not base_steps:
         if CFG.get("use_fixed_for_long_martingale", True):
-            base_steps = list(CFG["fixed_steps"])[:count]
+            base_steps = list(CFG.get("fixed_steps", [1.0, 2.0, 4.0, 8.0]))[:count]
             if len(base_steps) < count:
                 last = base_steps[-1] if base_steps else 1.0
                 base_steps += [last] * (count - len(base_steps))
             logger.info(f"   💰 PATCH_063.3: {count} ступеней -> fixed_steps: {base_steps}")
-        elif balance < CFG["min_balance_for_percent"]:
-            base_steps = list(CFG["fixed_steps"])[:count]
+        elif balance < CFG.get("min_balance_for_percent", 100):
+            base_steps = list(CFG.get("fixed_steps", [1.0, 2.0, 4.0, 8.0]))[:count]
         else:
-            base = round(balance * CFG["base_percent"] / 100, 2)
+            base = round(balance * CFG.get("base_percent", 1.0) / 100, 2)
             base_steps = [round(base * (2 ** i), 2) for i in range(count)]
 
     if double_mode and CFG.get("double_martingale_enabled", False):

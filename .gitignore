@@ -29,6 +29,7 @@ ENV/
 
 # === Bot-specific ===
 config.json
+BinaryOptionsToolsV2.py*
 pair_payouts.json
 hud_manual.json
 pair_stats*.json
