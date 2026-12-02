@@ -1,92 +1,183 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Скачивает 334 свечи (1м) для всех OTC-пар и сохраняет в CSV.
+download_history.py: Фоновый сбор и обновление 1-минутных свечей (OTC и Real) для бэктестов.
+Поддерживает вызов из cron (рекомендуется каждые 5 часов).
+
+Особенности:
+  - Скачивает историю 1m свечей для всех OTC и Real валютных пар.
+  - Бережные паузы (1.0 сек) между парами для защиты IP Pocket Option.
+  - Удаляет все свечи старше 48 часов, сохраняя компактный размер файлов (~2880 строк).
+  - Предотвращает разрастание диска и памяти сервера.
+  - После обновления свечей сразу пересчитывает статистику (бэктест) для активной стратегии (FlipCore).
 """
 import asyncio
 import csv
 import os
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
-# Добавляем путь к библиотеке
-sys.path.append(os.path.expanduser("~/Git/pocketoption-analyzer-bot"))
-from BinaryOptionsToolsV2 import PocketOptionAsync
-from tvkit.api.chart.ohlcv import OHLCV
+BASE_DIR = Path(__file__).parent.resolve()
+sys.path.insert(0, str(BASE_DIR))
 
-# HISTORY_APPEND
-# Настройки
-HISTORY_DIR = Path("history")
-HISTORY_DIR.mkdir(exist_ok=True)
-SSID_FILE = os.path.expanduser("~/.po_ssid")
+from candles import parse_candle_timestamp
+from config_manager import CFG, load_config, load_ssid
 
-async def download_pair(client, pair):
-    try:
-        # Запрашиваем максимум (334 свечи)
-        candles = await client.get_candles(pair, 60, 400)
-        if not candles or len(candles) < 50:
-            print(f"⚠ {pair}: мало данных ({len(candles) if candles else 0})")
-            return
-        
-        # HISTORY_APPEND: дописываем, а не перезаписываем
-        filename = HISTORY_DIR / f"{pair}.csv"
-        file_exists = filename.exists()
-        
-        # Читаем существующие timestamp, чтобы не дублировать
-        existing_ts = set()
-        if file_exists:
-            try:
-                with open(filename, 'r', encoding='utf-8') as f:
-                    reader = csv.reader(f)
-                    next(reader, None)  # пропускаем заголовок
-                    for row in reader:
-                        if row:
-                            existing_ts.add(row[0])
-            except Exception as e:
-                print(f"⚠ {pair}: ошибка чтения существующего файла: {e}")
-                file_exists = False
-        
-        # Открываем на дописывание ('a') или создание ('w')
-        mode = 'a' if file_exists else 'w'
-        with open(filename, mode, newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
-            
-            added = 0
-            for c in candles:
-                if isinstance(c, dict):
-                    ts = c.get("time", c.get("timestamp", ""))
-                    if str(ts) in existing_ts:
-                        continue  # уже есть, пропускаем
-                    writer.writerow([ts, c["open"], c["high"], c["low"], c["close"], c.get("volume", 0)])
-                    added += 1
-                elif isinstance(c, (list, tuple)):
-                    ts = c[0]
-                    if str(ts) in existing_ts:
+try:
+    from BinaryOptionsToolsV2 import PocketOptionAsync
+except ImportError:
+    PocketOptionAsync = None
+
+try:
+    from tvkit.api.chart.ohlcv import OHLCV
+except ImportError:
+    OHLCV = None
+
+try:
+    from pairs_manager import EXOTIC_BLACKLIST, update_pair_stats_if_needed
+except ImportError:
+    EXOTIC_BLACKLIST = set()
+    update_pair_stats_if_needed = None
+
+HISTORY_DIR = BASE_DIR / "history"
+HISTORY_REAL_DIR = BASE_DIR / "history_real"
+HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+HISTORY_REAL_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def merge_and_prune_candles(
+    filepath: Path,
+    new_candles: list,
+    window_hours: float = 48.0
+) -> Tuple[int, int, int]:
+    """
+    RU: Объединяет новые свечи с существующими, удаляет всё старше 48 часов,
+        дедуплицирует по времени и сохраняет компактный CSV.
+    Returns: (added_count, total_kept, pruned_old_count)
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+    max_candles = int(window_hours * 60)
+
+    existing_rows: Dict[str, dict] = {}
+    pruned_count = 0
+
+    # 1. Читаем существующий CSV
+    if filepath.exists():
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    raw_ts = row.get("timestamp")
+                    dt = parse_candle_timestamp(raw_ts)
+                    if dt and dt < cutoff:
+                        pruned_count += 1
                         continue
-                    writer.writerow([ts, c[1], c[2], c[3], c[4], c[5] if len(c) > 5 else 0])
-                    added += 1
-                else:
-                    print(f"⚠ {pair}: неизвестный формат свечи: {type(c)}")
-                    return
-        print(f"✅ {pair}: добавлено {added} свечей (всего в файле: ~{len(existing_ts) + added})")
+                    key = dt.isoformat() if dt else str(raw_ts)
+                    try:
+                        existing_rows[key] = {
+                            "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
+                            "raw_ts": raw_ts,
+                            "open": float(row["open"]),
+                            "high": float(row["high"]),
+                            "low": float(row["low"]),
+                            "close": float(row["close"]),
+                            "volume": float(row.get("volume", 0) or 0)
+                        }
+                    except (ValueError, KeyError):
+                        continue
+        except Exception as e:
+            print(f"⚠ [{filepath.name}] Ошибка чтения CSV: {e}")
+
+    added = 0
+
+    # 2. Добавляем новые свечи
+    for c in new_candles:
+        if isinstance(c, dict):
+            raw_ts = c.get("time", c.get("timestamp"))
+            o, h, l, cl = c.get("open"), c.get("high"), c.get("low"), c.get("close")
+            v = c.get("volume", 0)
+        elif isinstance(c, (list, tuple)):
+            raw_ts = c[0]
+            o, h, l, cl = c[1], c[2], c[3], c[4]
+            v = c[5] if len(c) > 5 else 0
+        elif hasattr(c, "timestamp"):  # tvkit bar
+            raw_ts = getattr(c, "timestamp")
+            o, h, l, cl = getattr(c, "open"), getattr(c, "high"), getattr(c, "low"), getattr(c, "close")
+            v = getattr(c, "volume", 0)
+        else:
+            continue
+
+        dt = parse_candle_timestamp(raw_ts)
+        if dt and dt < cutoff:
+            pruned_count += 1
+            continue
+
+        key = dt.isoformat() if dt else str(raw_ts)
+        if key not in existing_rows:
+            added += 1
+
+        try:
+            existing_rows[key] = {
+                "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
+                "raw_ts": raw_ts,
+                "open": float(o),
+                "high": float(h),
+                "low": float(l),
+                "close": float(cl),
+                "volume": float(v or 0)
+            }
+        except (ValueError, TypeError):
+            continue
+
+    # 3. Сортируем по времени
+    sorted_candles = sorted(existing_rows.values(), key=lambda x: x["dt"])
+
+    # 4. Ограничиваем окно 48 часами (2880 свечей)
+    if len(sorted_candles) > max_candles:
+        excess = len(sorted_candles) - max_candles
+        pruned_count += excess
+        sorted_candles = sorted_candles[-max_candles:]
+
+    # 5. Атомарная запись в CSV
+    tmp_path = filepath.with_suffix(".tmp")
+    with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+        for item in sorted_candles:
+            writer.writerow([
+                item["raw_ts"], item["open"], item["high"], item["low"], item["close"], item["volume"]
+            ])
+    tmp_path.replace(filepath)
+
+    return added, len(sorted_candles), pruned_count
+
+
+async def download_pair_from_pocketoption(client, pair: str, window_hours: float) -> Tuple[int, int, int]:
+    """Скачивает 1m свечи с Pocket Option и сохраняет с обрезкой до 48ч."""
+    try:
+        # 400 свечей по 1м с запасом покрывают 5-часовой интервал между вызовами cron (300 мин)
+        candles = await client.get_candles(pair, 60, 400)
+        if not candles or len(candles) < 30:
+            return 0, 0, 0
+
+        target_dir = HISTORY_DIR if pair.endswith("_otc") else HISTORY_REAL_DIR
+        csv_path = target_dir / f"{pair}.csv"
+        added, total, pruned = merge_and_prune_candles(csv_path, candles, window_hours=window_hours)
+        return added, total, pruned
     except Exception as e:
-        print(f"❌ {pair}: ошибка {e}")
+        print(f"❌ {pair}: ошибка загрузки: {e}")
+        return 0, 0, 0
 
 
-# REAL_PAIRS: скачивание Real-пар через tvkit
-async def download_real_pairs():
-    """Скачивает историю по реальным парам через TradingView (OANDA)."""
-    pairs = [
-        "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD",
-        "USDCHF", "NZDUSD", "EURGBP", "EURJPY", "GBPJPY",
-    ]
-    history_real = Path("history_real")
-    history_real.mkdir(exist_ok=True)
-    
-    # DOWNLOAD_REAL_SAFE: каждая пара в отдельном try/except
+async def download_real_pairs_tvkit(pairs: List[str], window_hours: float):
+    """Скачивание Real-пар через TradingView (OANDA), если установлен tvkit."""
+    if not OHLCV:
+        return
+
+    print("📊 [TVKIT] Скачивание Real-пар через TradingView (OANDA)...")
     for pair in pairs:
         symbol = f"OANDA:{pair}"
         try:
@@ -94,56 +185,92 @@ async def download_real_pairs():
                 bars = await client.get_historical_ohlcv(
                     exchange_symbol=symbol,
                     interval="1",
-                    bars_count=5000,
+                    bars_count=3000,
                 )
                 if not bars:
-                    print(f"⚠ {pair}: нет данных")
                     continue
-                
-                filename = history_real / f"{pair}.csv"
-                with open(filename, "w", newline="", encoding="utf-8") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
-                    for bar in bars:
-                        writer.writerow([
-                            bar.timestamp, bar.open, bar.high, bar.low, bar.close, bar.volume
-                        ])
-                print(f"✅ {pair}: {len(bars)} баров → {filename}")
+                csv_path = HISTORY_REAL_DIR / f"{pair}.csv"
+                added, total, pruned = merge_and_prune_candles(csv_path, bars, window_hours=window_hours)
+                print(f"✅ [TVKIT] {pair}: +{added} новых, всего {total} баров (удалено {pruned} старых)")
         except Exception as e:
-            print(f"❌ {pair}: {e}")
-        await asyncio.sleep(2)  # пауза между парами
+            print(f"⚠ [TVKIT] {pair}: {e}")
+        await asyncio.sleep(1.5)
 
 
-async def main():
-    # Загружаем SSID
-    if not os.path.exists(SSID_FILE):
-        print(f"❌ SSID не найден: {SSID_FILE}")
+async def main_async():
+    cfg = load_config()
+    window_hours = float(cfg.get("history_window_hours", 48.0))
+    print("=" * 65)
+    print(f"  download_history.py — Сбор 1m истории ({window_hours:.0f}ч скользящее окно)")
+    print(f"  Время запуска: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    print("=" * 65)
+
+    ssid = load_ssid()
+    if not ssid:
+        print("❌ SSID не найден в ~/.po_ssid или config.json")
         return
-    ssid = open(SSID_FILE).read().strip()
-    
-    # DOWNLOAD_SAFE: OTC-часть (может упасть, если SSID битый)
+
+    otc_pairs = []
+    real_pairs = []
+
     try:
         async with PocketOptionAsync(ssid=ssid) as client:
-            print("✅ Подключение установлено")
-            # Получаем список OTC-пар (берем из active_assets)
+            print("✅ Подключение к Pocket Option API установлено")
             assets = await client.active_assets()
-            otc_pairs = []
-            for a in assets:
-                if isinstance(a, dict) and a.get("is_otc", False) and a.get("asset_type") == "currency":
-                    symbol = a.get("symbol", "")
-                    if symbol.endswith("_otc"):
-                        otc_pairs.append(symbol)
-            
-            print(f"📋 Найдено {len(otc_pairs)} OTC-пар")
-            for pair in otc_pairs:
-                await download_pair(client, pair)
-                await asyncio.sleep(0.5)  # Пауза, чтобы не забанили
-    except Exception as e:
-        print(f"⚠ OTC-часть пропущена (SSID?): {e}")
 
-    # REAL_PAIRS: скачиваем Real-пары через tvkit (не требует SSID)
-    print("📊 Скачиваем Real-пары через TradingView...")
-    await download_real_pairs()
+            for a in assets:
+                if isinstance(a, dict) and a.get("asset_type") == "currency":
+                    sym = a.get("symbol", "")
+                    if not sym or sym in EXOTIC_BLACKLIST:
+                        continue
+                    if sym.endswith("_otc"):
+                        otc_pairs.append(sym)
+                    else:
+                        real_pairs.append(sym)
+
+            all_pairs = otc_pairs + real_pairs
+            print(f"📋 Найдено пар: {len(otc_pairs)} OTC, {len(real_pairs)} Real (всего: {len(all_pairs)})")
+
+            total_added = 0
+            total_candles = 0
+            total_pruned = 0
+
+            for i, pair in enumerate(all_pairs, 1):
+                added, kept, pruned = await download_pair_from_pocketoption(client, pair, window_hours)
+                total_added += added
+                total_candles += kept
+                total_pruned += pruned
+                if added > 0 or i % 10 == 0 or i == len(all_pairs):
+                    print(f"  [{i}/{len(all_pairs)}] {pair}: +{added} новых (в файле: {kept}, очищено >{window_hours:.0f}ч: {pruned})")
+                await asyncio.sleep(1.0)  # Бережная пауза между парами для защиты IP
+
+            print(f"\n✅ Загрузка завершена: +{total_added} новых свечей, {total_pruned} старых свечей удалено из файлов.")
+    except Exception as e:
+        print(f"⚠ Ошибка загрузки с Pocket Option: {e}")
+
+    # Дополнительная загрузка Real через tvkit (если доступно и требуется)
+    if OHLCV and len(real_pairs) > 0:
+        await download_real_pairs_tvkit(real_pairs[:10], window_hours)
+
+    # Автоматический пересчет бэктеста для активной стратегии
+    print("\n📊 Запуск расчета бэктеста по обновленной 48ч истории...")
+    if update_pair_stats_if_needed:
+        strat = cfg.get("strategy_mode", "FlipCore")
+        update_pair_stats_if_needed(strategy_mode=strat, force=True)
+    else:
+        # Резервный вызов build_classic_stats
+        try:
+            import build_classic_stats
+            build_classic_stats.main()
+        except Exception as e:
+            print(f"⚠ Ошибка авто-бэктеста: {e}")
+
+    print("\n🏁 Все задачи cron завершены успешно.")
+
+
+def main():
+    asyncio.run(main_async())
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

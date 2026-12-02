@@ -18,7 +18,7 @@ BASE_DIR = Path(__file__).parent.resolve()
 CONFIG_FILE = BASE_DIR / "config.json"
 HISTORY_DIRS = [BASE_DIR / "history", BASE_DIR / "history_real"]
 
-from candles import get_close
+from candles import get_close, parse_candle_timestamp
 from config_manager import load_config
 
 try:
@@ -46,14 +46,10 @@ def load_candles(csv_path: Path, cutoff: datetime, max_candles: int) -> list:
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                ts_str = row.get("timestamp", "")
-                if ts_str:
-                    try:
-                        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                        if dt < cutoff:
-                            continue
-                    except Exception:
-                        pass
+                raw_ts = row.get("timestamp")
+                dt = parse_candle_timestamp(raw_ts)
+                if dt and dt < cutoff:
+                    continue
                 try:
                     candles.append({
                         "open": float(row["open"]),

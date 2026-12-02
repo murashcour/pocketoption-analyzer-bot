@@ -11,6 +11,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from candles import parse_candle_timestamp
+
 BASE_DIR = Path(__file__).parent.resolve()
 HISTORY_DIR = BASE_DIR / "history"
 HISTORY_REAL_DIR = BASE_DIR / "history_real"
@@ -53,14 +55,10 @@ def analyze_csv_candles(filepath: Path, cfg: dict, window_hours: float = 48.0) -
         with open(filepath, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                ts_str = row.get("timestamp", "")
-                if ts_str:
-                    try:
-                        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                        if dt < cutoff:
-                            continue
-                    except Exception:
-                        pass
+                raw_ts = row.get("timestamp")
+                dt = parse_candle_timestamp(raw_ts)
+                if dt and dt < cutoff:
+                    continue
                 try:
                     candles.append({
                         "open": float(row["open"]),

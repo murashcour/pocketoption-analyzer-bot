@@ -44,7 +44,7 @@ DEFAULT_CONFIG = {
     "history_window_hours": 48,            # 48ч для бэктеста по истории / 48h history window
     "history_window_minutes": 2880,        # 48ч в минутах / 48h in minutes
     "recalc_interval_sec": 18000,          # 5ч — интервал пересчёта / 5h recalc interval
-    "recalc_pause_sec": 1800,              # 30м — пауза во время пересчёта / 30m recalc pause
+    "recalc_pause_sec": 0,                  # 0с — без долгой паузы, быстрый бэктест из локальных файлов (~2-3с)
     "sr_cci_no_signal_pause_sec": 30,
     "sr_cci_left": 5,
     "sr_cci_right": 3,

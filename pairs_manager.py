@@ -14,9 +14,10 @@ import csv
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
+from candles import parse_candle_timestamp
 from config_manager import BASE_DIR, CFG, logger
 from strategy_sr_cci import backtest_sr_cci
 
@@ -211,54 +212,87 @@ def get_pair_winrate(pair: str, strategy_mode: Optional[str] = None) -> Optional
 
 
 async def download_history_candles(client, pair: str, count: int = 400) -> int:
-    """RU: Загрузка свечей по паре и добавление в history/{pair}.csv без дубликатов."""
-    history_dir = os.path.join(BASE_DIR, "history")
-    os.makedirs(history_dir, exist_ok=True)
-    filename = os.path.join(history_dir, f"{pair}.csv")
+    """RU: Загрузка свечей по паре и добавление в CSV с очисткой старше 48ч."""
+    target_dir = os.path.join(BASE_DIR, "history") if pair.endswith("_otc") else os.path.join(BASE_DIR, "history_real")
+    os.makedirs(target_dir, exist_ok=True)
+    filename = os.path.join(target_dir, f"{pair}.csv")
 
     try:
         candles = await client.get_candles(pair, 60, count)
         if not candles or len(candles) < 30:
             return 0
 
-        existing_ts = set()
-        file_exists = os.path.exists(filename)
-        if file_exists:
+        window_hours = float(CFG.get("history_window_hours", 48.0))
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+        max_candles = int(window_hours * 60)
+
+        existing_rows = {}
+        if os.path.exists(filename):
             try:
                 with open(filename, "r", encoding="utf-8") as f:
-                    reader = csv.reader(f)
-                    next(reader, None)
-                    for row in reader:
-                        if row:
-                            existing_ts.add(str(row[0]))
+                    for row in csv.DictReader(f):
+                        raw_ts = row.get("timestamp")
+                        dt = parse_candle_timestamp(raw_ts)
+                        if dt and dt < cutoff:
+                            continue
+                        key = dt.isoformat() if dt else str(raw_ts)
+                        existing_rows[key] = {
+                            "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
+                            "raw_ts": raw_ts,
+                            "open": float(row["open"]),
+                            "high": float(row["high"]),
+                            "low": float(row["low"]),
+                            "close": float(row["close"]),
+                            "volume": float(row.get("volume", 0) or 0)
+                        }
             except Exception:
-                file_exists = False
+                pass
 
-        mode = "a" if file_exists else "w"
         added = 0
-        with open(filename, mode, newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+        for c in candles:
+            if isinstance(c, dict):
+                raw_ts = c.get("time", c.get("timestamp"))
+                o, h, l, cl = c.get("open"), c.get("high"), c.get("low"), c.get("close")
+                v = c.get("volume", 0)
+            elif isinstance(c, (list, tuple)):
+                raw_ts = c[0]
+                o, h, l, cl = c[1], c[2], c[3], c[4]
+                v = c[5] if len(c) > 5 else 0
+            else:
+                continue
 
-            for c in candles:
-                if isinstance(c, dict):
-                    ts = str(c.get("time", c.get("timestamp", "")))
-                    if ts and ts in existing_ts:
-                        continue
-                    writer.writerow([ts, c["open"], c["high"], c["low"], c["close"], c.get("volume", 0)])
-                    if ts:
-                        existing_ts.add(ts)
-                    added += 1
-                elif isinstance(c, (list, tuple)):
-                    ts = str(c[0])
-                    if ts and ts in existing_ts:
-                        continue
-                    vol = c[5] if len(c) > 5 else 0
-                    writer.writerow([ts, c[1], c[2], c[3], c[4], vol])
-                    if ts:
-                        existing_ts.add(ts)
-                    added += 1
+            dt = parse_candle_timestamp(raw_ts)
+            if dt and dt < cutoff:
+                continue
+            key = dt.isoformat() if dt else str(raw_ts)
+            if key not in existing_rows:
+                added += 1
+            try:
+                existing_rows[key] = {
+                    "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
+                    "raw_ts": raw_ts,
+                    "open": float(o),
+                    "high": float(h),
+                    "low": float(l),
+                    "close": float(cl),
+                    "volume": float(v or 0)
+                }
+            except (ValueError, TypeError):
+                continue
+
+        sorted_candles = sorted(existing_rows.values(), key=lambda x: x["dt"])
+        if len(sorted_candles) > max_candles:
+            sorted_candles = sorted_candles[-max_candles:]
+
+        tmp_path = filename + ".tmp"
+        with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+            for item in sorted_candles:
+                writer.writerow([
+                    item["raw_ts"], item["open"], item["high"], item["low"], item["close"], item["volume"]
+                ])
+        os.replace(tmp_path, filename)
         return added
     except Exception as e:
         logger.debug(f"download_history_candles({pair}): {e}")
@@ -332,7 +366,6 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool
     stats = {}
 
     # Окно истории: history_window_hours (по умолчанию 48ч)
-    from datetime import datetime, timedelta, timezone
     window_hours = float(CFG.get("history_window_hours", 48))
     history_min = int(window_hours * 60)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
@@ -349,20 +382,19 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool
             try:
                 with open(fpath, "r", encoding="utf-8") as f:
                     for row in csv.DictReader(f):
-                        ts_str = row.get("timestamp", "")
-                        if ts_str:
-                            try:
-                                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                                if dt < cutoff:
-                                    continue
-                            except Exception:
-                                pass
-                        candles.append({
-                            "open": float(row["open"]),
-                            "high": float(row["high"]),
-                            "low": float(row["low"]),
-                            "close": float(row["close"])
-                        })
+                        raw_ts = row.get("timestamp")
+                        dt = parse_candle_timestamp(raw_ts)
+                        if dt and dt < cutoff:
+                            continue
+                        try:
+                            candles.append({
+                                "open": float(row["open"]),
+                                "high": float(row["high"]),
+                                "low": float(row["low"]),
+                                "close": float(row["close"])
+                            })
+                        except (ValueError, KeyError):
+                            continue
             except Exception:
                 continue
 

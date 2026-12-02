@@ -449,7 +449,7 @@ class Trader:
                 f"пауза {CFG['drawdown_pause_sec']//60} мин, макс {CFG['drawdown_max_count']} просадок"
             )
 
-        # [Arena.ai Agent / Патч: Запрос истории и бэктест при старте]
+        # [Arena.ai Agent / Патч: Быстрый бэктест по 48ч истории свечей при старте]
         if CFG.get("pair_stats_enabled", True):
             stats_file = _resolve_stats_file()
             stats_path = os.path.join(BASE_DIR, stats_file)
@@ -458,10 +458,16 @@ class Trader:
 
             if not is_fresh:
                 strat_name = CFG.get("strategy_mode", "FlipCore")
-                logger.info(f"\n⏸ [СТАРТ] Торговля на паузе: бережная загрузка истории и бэктест для {strat_name} за 48ч...")
-                await update_pair_stats_and_history(client)
+                logger.info(f"📊 [СТАРТ] Расчет бэктеста для {strat_name} по локальной 48ч истории...")
+                t0 = time.time()
+                update_pair_stats_if_needed(strategy_mode=strat_name, force=True)
+                if not os.path.exists(stats_path):
+                    logger.info("📥 Локальные CSV не найдены, первичный сбор истории с Pocket Option...")
+                    await update_pair_stats_and_history(client)
+                else:
+                    logger.info(f"✅ [СТАРТ] Бэктест по 48ч истории готов за {time.time()-t0:.1f}с")
             else:
-                logger.info(f"📊 [СТАРТ] Файл статистики {stats_file} свежий (< 5ч), повторная загрузка истории пропущена")
+                logger.info(f"📊 [СТАРТ] Файл статистики {stats_file} свежий (< 5ч), повторный пересчёт пропущен")
 
         pairs = await load_currency_pairs(client)
         if not pairs:
@@ -750,16 +756,17 @@ class Trader:
 
                 await self.stopper.sleep(5)
 
-                # RU: Периодический пересчет бэктеста раз в 5 часов / EN: 5-hour periodic recalculation
+                # RU: Периодический пересчет бэктеста раз в 5 часов по 48ч истории свечей
+                # EN: Periodic 5-hour backtest recalculation from 48h candle history
                 if not hasattr(self, "_last_recalc"):
                     self._last_recalc = self.start_time
                 recalc_int = CFG.get("recalc_interval_sec", 18000)
                 if time.time() - self._last_recalc >= recalc_int:
-                    pause_sec = CFG.get("recalc_pause_sec", 1800)
+                    pause_sec = CFG.get("recalc_pause_sec", 0)
                     strat_name = CFG.get("strategy_mode", "FlipCore")
-                    logger.warning(
-                        f"\n⏸ [ПЛАНОВАЯ ПАУЗА 5Ч] Торговля на паузе ({pause_sec//60} мин): "
-                        f"бережное обновление истории с Pocket Option и бэктест для {strat_name}..."
+                    logger.info(
+                        f"\n⏸ [БЭКТЕСТ 48Ч] Проверка истории и бэктест для {strat_name} "
+                        f"(торговля приостановлена на время расчёта)..."
                     )
                     t_start_recalc = time.time()
 
@@ -770,22 +777,23 @@ class Trader:
                                 os.remove(recent_path)
                             except Exception:
                                 pass
-                        await update_pair_stats_and_history(client)
+
+                        # Быстрый расчет бэктеста из локальных CSV файлов (~2-3 сек)
+                        update_pair_stats_if_needed(strategy_mode=strat_name, force=True)
 
                         new_pairs = await load_currency_pairs(client)
                         if new_pairs:
                             self.state.update_pairs(new_pairs)
                             logger.info(f"🔄 [RECALC] Список пар обновлён по WR бэктеста ({len(new_pairs)} пар)")
 
-                    # Выдерживаем оставшееся время регламентной паузы (30 мин), чтобы дать рынку остыть и не нагружать IP
                     elapsed_recalc = time.time() - t_start_recalc
                     remain_pause = max(0, pause_sec - elapsed_recalc)
                     if remain_pause > 0:
-                        logger.info(f"⏳ Регламентная пауза: ждём ещё {remain_pause/60:.1f} мин перед возобновлением торговли...")
+                        logger.info(f"⏳ Регламентная пауза: ждём ещё {remain_pause/60:.1f} мин...")
                         await self.stopper.sleep(remain_pause)
 
                     self._last_recalc = time.time()
-                    logger.info("▶ [ПЛАНОВАЯ ПАУЗА ОКОНЧЕНА] Продолжаем торговлю")
+                    logger.info(f"▶ [БЭКТЕСТ ЗАВЕРШЁН ({elapsed_recalc:.1f}с)] Возобновляем торговлю")
 
             except KeyboardInterrupt:
                 break

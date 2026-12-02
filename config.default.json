@@ -94,7 +94,7 @@
   "sr_cci_no_signal_pause_sec": 15,
   "history_window_minutes": 1440,
   "recalc_interval_sec": 18000,
-  "recalc_pause_sec": 1800,
+  "recalc_pause_sec": 0,
   "max_runtime_hours": 168,
   "max_error_streak": 5,
   "candle_start_max_sec": 8,

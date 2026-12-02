@@ -45,8 +45,49 @@ def get_high(c): return candle_field(c, "high")
 def get_low(c): return candle_field(c, "low")
 
 
+from datetime import datetime, timezone
+from typing import Optional
+
+
+def parse_candle_timestamp(ts) -> Optional[datetime]:
+    """
+    RU: Универсальный парсер метки времени свечи (UNIX секунды, миллисекунды, ISO-8601).
+    Возвращает datetime с таймзоной UTC или None.
+    EN: Universal candle timestamp parser (UNIX seconds, ms, or ISO-8601 string).
+    Returns UTC-aware datetime or None.
+    """
+    if ts is None or ts == "":
+        return None
+    if isinstance(ts, datetime):
+        if ts.tzinfo is None:
+            return ts.replace(tzinfo=timezone.utc)
+        return ts
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        if val > 1e11:
+            val /= 1000.0
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    ts_str = str(ts).strip()
+    try:
+        val = float(ts_str)
+        if val > 1e11:
+            val /= 1000.0
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        pass
+    return None
+
+
 def get_time(c):
     try:
         return candle_field(c, "time")
     except (KeyError, ValueError):
         return candle_field(c, "timestamp")
+
