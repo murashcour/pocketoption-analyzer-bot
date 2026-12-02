@@ -669,6 +669,8 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
         cur_bet = getattr(state, "adaptive_bet", _start_bet)
         series_pnl = getattr(state, "adaptive_series_pnl", 0.0)
         series_trades = getattr(state, "adaptive_series_trades", 0)
+        step_num = series_trades + 1
+        cur_series = state.total_series + 1
 
         expected_bet = round(_start_bet * (_mult ** (cur_step - 1)), 2)
         if abs(cur_bet - expected_bet) > 0.05:
@@ -677,8 +679,8 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
 
         direction_str = "ВВЕРХ ⬆️ (CALL)" if signal == "CALL" else "ВНИЗ ⬇️ (PUT)"
         logger.info(
-            f"\n🎬 [ADAPTIVE] Шаг {cur_step}/{_max_steps} {direction_str} на {pair} | "
-            f"Ставка: ${cur_bet:.2f} | Серия PnL: ${series_pnl:+.2f} ({series_trades} сдел.) | Баланс: ${B_start:.2f}"
+            f"\n🎬 [ADAPTIVE] Серия #{cur_series} | Шаг {step_num} {direction_str} на {pair} | "
+            f"Ставка: ${cur_bet:.2f} (уровень {cur_step}/{_max_steps}) | Серия PnL: ${series_pnl:+.2f} | Баланс: ${B_start:.2f}"
         )
 
         state.last_signal = signal

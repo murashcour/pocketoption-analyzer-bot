@@ -191,12 +191,11 @@ def render_hud(
 
     # [Arena.ai Agent / Патч: Статус активной серии и адаптивной лестницы]
     cur_series = state.total_series + 1
-    ad_step = getattr(state, "adaptive_step", 1)
-    max_steps = 13
+    series_step = getattr(state, "adaptive_series_trades", 0) + 1
     ad_bet = getattr(state, "adaptive_bet", 1.0)
     ad_pnl = getattr(state, "adaptive_series_pnl", 0.0)
 
-    lines.append(_line(f"Серия / Шаг: {BOLD}{YELLOW}Серия #{cur_series} | Шаг {ad_step}/{max_steps}{RESET} (${ad_bet:.2f})"))
+    lines.append(_line(f"Серия / Шаг: {BOLD}{YELLOW}Серия #{cur_series} | Шаг {series_step}{RESET} (${ad_bet:.2f})"))
     if ad_pnl != 0.0:
         pnl_col = GREEN if ad_pnl > 0 else RED
         lines.append(_line(f"PnL серии:   {pnl_col}{ad_pnl:+.2f}${RESET} (цель > 0)"))
@@ -280,6 +279,7 @@ def save_hud_to_json(
         "max_trades": getattr(state, "max_trades", None),
         # [Arena.ai Agent / Метрики адаптивной лестницы]
         "current_series": state.total_series + 1,
+        "series_step": getattr(state, "adaptive_series_trades", 0) + 1,
         "adaptive_step": getattr(state, "adaptive_step", 1),
         "adaptive_max_steps": 13,
         "adaptive_bet": getattr(state, "adaptive_bet", 1.0),

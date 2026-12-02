@@ -179,12 +179,11 @@ def main():
 
     # [Arena.ai Agent / Патч: Отображение статуса активной серии и шага]
     cur_series = data.get("current_series", data.get("total_series", 0) + 1)
-    ad_step = data.get("adaptive_step", 1)
-    max_steps = data.get("adaptive_max_steps", 13)
+    series_step = data.get("series_step", data.get("adaptive_series_trades", 0) + 1)
     ad_bet = data.get("adaptive_bet", 1.0)
     ad_pnl = data.get("adaptive_series_pnl", 0.0)
 
-    lines.append(_line(f"Серия / Шаг: {BOLD}{YELLOW}Серия #{cur_series} | Шаг {ad_step}/{max_steps}{RESET} (${ad_bet:.2f})"))
+    lines.append(_line(f"Серия / Шаг: {BOLD}{YELLOW}Серия #{cur_series} | Шаг {series_step}{RESET} (${ad_bet:.2f})"))
     if ad_pnl != 0.0:
         pnl_col = GREEN if ad_pnl > 0 else RED
         lines.append(_line(f"PnL серии:   {pnl_col}{ad_pnl:+.2f}${RESET} (цель > 0)"))
