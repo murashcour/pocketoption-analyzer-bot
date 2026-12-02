@@ -210,7 +210,107 @@ def get_pair_winrate(pair: str, strategy_mode: Optional[str] = None) -> Optional
     return stats.get(pair)
 
 
-def update_pair_stats_if_needed(strategy_mode: Optional[str] = None):
+async def download_history_candles(client, pair: str, count: int = 400) -> int:
+    """RU: Загрузка свечей по паре и добавление в history/{pair}.csv без дубликатов."""
+    history_dir = os.path.join(BASE_DIR, "history")
+    os.makedirs(history_dir, exist_ok=True)
+    filename = os.path.join(history_dir, f"{pair}.csv")
+
+    try:
+        candles = await client.get_candles(pair, 60, count)
+        if not candles or len(candles) < 30:
+            return 0
+
+        existing_ts = set()
+        file_exists = os.path.exists(filename)
+        if file_exists:
+            try:
+                with open(filename, "r", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    next(reader, None)
+                    for row in reader:
+                        if row:
+                            existing_ts.add(str(row[0]))
+            except Exception:
+                file_exists = False
+
+        mode = "a" if file_exists else "w"
+        added = 0
+        with open(filename, mode, newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+
+            for c in candles:
+                if isinstance(c, dict):
+                    ts = str(c.get("time", c.get("timestamp", "")))
+                    if ts and ts in existing_ts:
+                        continue
+                    writer.writerow([ts, c["open"], c["high"], c["low"], c["close"], c.get("volume", 0)])
+                    if ts:
+                        existing_ts.add(ts)
+                    added += 1
+                elif isinstance(c, (list, tuple)):
+                    ts = str(c[0])
+                    if ts and ts in existing_ts:
+                        continue
+                    vol = c[5] if len(c) > 5 else 0
+                    writer.writerow([ts, c[1], c[2], c[3], c[4], vol])
+                    if ts:
+                        existing_ts.add(ts)
+                    added += 1
+        return added
+    except Exception as e:
+        logger.debug(f"download_history_candles({pair}): {e}")
+        return 0
+
+
+async def download_all_history(client, pairs_to_download: Optional[List[str]] = None, delay_sec: float = 1.0) -> int:
+    """
+    RU: Бережное скачивание истории свечей по валютным парам.
+        Пауза delay_sec между парами, чтобы не перегружать IP Pocket Option.
+    """
+    if pairs_to_download is None:
+        try:
+            assets = await client.active_assets()
+            pairs_to_download = []
+            for a in assets:
+                if isinstance(a, dict) and a.get("asset_type") == "currency":
+                    sym = a.get("symbol", "")
+                    if sym and sym not in EXOTIC_BLACKLIST:
+                        pairs_to_download.append(sym)
+        except Exception as e:
+            logger.error(f"❌ Ошибка получения списка пар для истории: {e}")
+            return 0
+
+    logger.info(f"📥 [ИСТОРИЯ] Обновление истории по {len(pairs_to_download)} парам (пауза {delay_sec}с между парами)...")
+    total_added = 0
+    import asyncio
+    for i, pair in enumerate(pairs_to_download, 1):
+        added = await download_history_candles(client, pair)
+        total_added += added
+        if i % 10 == 0 or i == len(pairs_to_download):
+            logger.info(f"   ...прогресс загрузки: {i}/{len(pairs_to_download)} пар (+{total_added} новых баров)")
+        await asyncio.sleep(delay_sec)
+
+    logger.info(f"✅ [ИСТОРИЯ] Загрузка истории завершена (+{total_added} баров)")
+    return total_added
+
+
+async def update_pair_stats_and_history(client, strategy_mode: Optional[str] = None):
+    """
+    RU: Полный цикл:
+        1. Запрос истории свечей с Pocket Option API (пауза 1с между парами).
+        2. Индивидуальный бэктест для текущей стратегии (FlipCore / SR_CCI / Classic) за 48ч.
+        3. Сохранение pair_stats.
+    """
+    strat = strategy_mode or CFG.get("strategy_mode", "FlipCore")
+    logger.info(f"🔄 [СБОР ДАННЫХ] Запрос истории и расчет бэктеста для стратегии {strat}...")
+    await download_all_history(client, delay_sec=1.0)
+    update_pair_stats_if_needed(strategy_mode=strat, force=True)
+
+
+def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool = False):
     strat = strategy_mode or CFG.get("strategy_mode", "FlipCore")
     if strat == "FlipCore":
         stats_filename = "pair_stats_flip_core.json"
@@ -224,11 +324,11 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None):
     history_real_dir = os.path.join(BASE_DIR, "history_real")
 
     recalc_interval = float(CFG.get("recalc_interval_sec", 18000))
-    if os.path.exists(stats_path) and (time.time() - os.path.getmtime(stats_path)) < recalc_interval:
+    if not force and os.path.exists(stats_path) and (time.time() - os.path.getmtime(stats_path)) < recalc_interval:
         logger.info(f"📊 {stats_filename} свежий — пропуск пересчёта")
         return
 
-    logger.info(f"🔄 Пересчёт статистики пар для стратегии {strat} по истории...")
+    logger.info(f"🔄 Запуск индивидуального бэктеста по истории для стратегии: {strat}...")
     stats = {}
 
     # Окно истории: history_window_hours (по умолчанию 48ч)

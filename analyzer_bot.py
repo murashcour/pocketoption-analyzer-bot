@@ -88,11 +88,13 @@ from pairs_manager import (
     _ensure_good_payout,
     _filter_pairs_by_stats,
     _load_pair_stats,
+    _resolve_stats_file,
     check_payout,
     get_pair_winrate,
     get_payout_range,
     load_currency_pairs,
     parse_payout,
+    update_pair_stats_and_history,
     update_pair_stats_if_needed,
     update_sr_cci_stats_if_needed,
 )
@@ -447,8 +449,19 @@ class Trader:
                 f"пауза {CFG['drawdown_pause_sec']//60} мин, макс {CFG['drawdown_max_count']} просадок"
             )
 
+        # [Arena.ai Agent / Патч: Запрос истории и бэктест при старте]
         if CFG.get("pair_stats_enabled", True):
-            update_pair_stats_if_needed()
+            stats_file = _resolve_stats_file()
+            stats_path = os.path.join(BASE_DIR, stats_file)
+            recalc_int = float(CFG.get("recalc_interval_sec", 18000))
+            is_fresh = os.path.exists(stats_path) and (time.time() - os.path.getmtime(stats_path)) < recalc_int
+
+            if not is_fresh:
+                strat_name = CFG.get("strategy_mode", "FlipCore")
+                logger.info(f"\n⏸ [СТАРТ] Торговля на паузе: бережная загрузка истории и бэктест для {strat_name} за 48ч...")
+                await update_pair_stats_and_history(client)
+            else:
+                logger.info(f"📊 [СТАРТ] Файл статистики {stats_file} свежий (< 5ч), повторная загрузка истории пропущена")
 
         pairs = await load_currency_pairs(client)
         if not pairs:
@@ -743,22 +756,36 @@ class Trader:
                 recalc_int = CFG.get("recalc_interval_sec", 18000)
                 if time.time() - self._last_recalc >= recalc_int:
                     pause_sec = CFG.get("recalc_pause_sec", 1800)
-                    logger.warning(f"⏸ PATCH_057: пауза {pause_sec//60} мин для пересчёта статистики...")
-                    await self.stopper.sleep(pause_sec)
+                    strat_name = CFG.get("strategy_mode", "FlipCore")
+                    logger.warning(
+                        f"\n⏸ [ПЛАНОВАЯ ПАУЗА 5Ч] Торговля на паузе ({pause_sec//60} мин): "
+                        f"бережное обновление истории с Pocket Option и бэктест для {strat_name}..."
+                    )
+                    t_start_recalc = time.time()
 
                     if CFG.get("pair_stats_enabled", True):
                         recent_path = os.path.join(BASE_DIR, "pair_stats_recent.json")
                         if os.path.exists(recent_path):
-                            os.remove(recent_path)
-                        update_pair_stats_if_needed()
+                            try:
+                                os.remove(recent_path)
+                            except Exception:
+                                pass
+                        await update_pair_stats_and_history(client)
 
                         new_pairs = await load_currency_pairs(client)
                         if new_pairs:
                             self.state.update_pairs(new_pairs)
                             logger.info(f"🔄 [RECALC] Список пар обновлён по WR бэктеста ({len(new_pairs)} пар)")
 
+                    # Выдерживаем оставшееся время регламентной паузы (30 мин), чтобы дать рынку остыть и не нагружать IP
+                    elapsed_recalc = time.time() - t_start_recalc
+                    remain_pause = max(0, pause_sec - elapsed_recalc)
+                    if remain_pause > 0:
+                        logger.info(f"⏳ Регламентная пауза: ждём ещё {remain_pause/60:.1f} мин перед возобновлением торговли...")
+                        await self.stopper.sleep(remain_pause)
+
                     self._last_recalc = time.time()
-                    logger.info("▶ PATCH_057: пауза окончена, продолжаем торговлю")
+                    logger.info("▶ [ПЛАНОВАЯ ПАУЗА ОКОНЧЕНА] Продолжаем торговлю")
 
             except KeyboardInterrupt:
                 break
