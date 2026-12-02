@@ -16,12 +16,26 @@ import csv
 import os
 import sys
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(BASE_DIR))
+
+# RU: Автоматическое подключение venv при запуске через системный python3
+for candidate in [
+    BASE_DIR / "venv",
+    BASE_DIR / ".venv",
+    Path.home() / "venv",
+    Path.home() / ".venv",
+    Path("/home/ps4/Git/pocketoption-analyzer-bot/venv"),
+]:
+    if candidate.exists():
+        for sp in candidate.glob("lib/python*/site-packages"):
+            if sp.exists() and str(sp) not in sys.path:
+                sys.path.insert(0, str(sp))
 
 from candles import parse_candle_timestamp
 from config_manager import CFG, load_config, load_ssid
@@ -48,6 +62,50 @@ HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 HISTORY_REAL_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def prune_all_existing_history(window_hours: float = 48.0) -> int:
+    """RU: Быстрая однократная очистка всех существующих файлов от свечей старше 48 часов."""
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+    max_candles = int(window_hours * 60)
+    pruned_total = 0
+
+    for hdir in [HISTORY_DIR, HISTORY_REAL_DIR]:
+        if not hdir.exists():
+            continue
+        for csv_path in hdir.glob("*.csv"):
+            try:
+                with open(csv_path, "r", encoding="utf-8") as f:
+                    header = f.readline()
+                    if not header:
+                        continue
+                    fieldnames = [c.strip() for c in header.strip().split(",")]
+                    tail = deque(f, maxlen=max_candles + 1000)
+
+                rows_kept = []
+                for line in tail:
+                    parts = line.strip().split(",")
+                    if len(parts) < 5:
+                        continue
+                    dt = parse_candle_timestamp(parts[0])
+                    if dt and dt < cutoff:
+                        continue
+                    rows_kept.append(parts)
+
+                if len(rows_kept) > max_candles:
+                    rows_kept = rows_kept[-max_candles:]
+
+                tmp = csv_path.with_suffix(".tmp")
+                with open(tmp, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(fieldnames)
+                    for r in rows_kept:
+                        writer.writerow(r)
+                tmp.replace(csv_path)
+                pruned_total += 1
+            except Exception:
+                pass
+    return pruned_total
+
+
 def merge_and_prune_candles(
     filepath: Path,
     new_candles: list,
@@ -64,30 +122,33 @@ def merge_and_prune_candles(
     existing_rows: Dict[str, dict] = {}
     pruned_count = 0
 
-    # 1. Читаем существующий CSV
+    # 1. Читаем существующий CSV с хвоста файла (быстро для файлов любого размера)
     if filepath.exists():
         try:
             with open(filepath, "r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    raw_ts = row.get("timestamp")
-                    dt = parse_candle_timestamp(raw_ts)
-                    if dt and dt < cutoff:
-                        pruned_count += 1
-                        continue
-                    key = dt.isoformat() if dt else str(raw_ts)
-                    try:
-                        existing_rows[key] = {
-                            "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
-                            "raw_ts": raw_ts,
-                            "open": float(row["open"]),
-                            "high": float(row["high"]),
-                            "low": float(row["low"]),
-                            "close": float(row["close"]),
-                            "volume": float(row.get("volume", 0) or 0)
-                        }
-                    except (ValueError, KeyError):
-                        continue
+                header = f.readline()
+                if header:
+                    fieldnames = [c.strip() for c in header.strip().split(",")]
+                    tail = deque(f, maxlen=max_candles + 1000)
+                    for row in csv.DictReader(tail, fieldnames=fieldnames):
+                        raw_ts = row.get("timestamp")
+                        dt = parse_candle_timestamp(raw_ts)
+                        if dt and dt < cutoff:
+                            pruned_count += 1
+                            continue
+                        key = dt.isoformat() if dt else str(raw_ts)
+                        try:
+                            existing_rows[key] = {
+                                "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
+                                "raw_ts": raw_ts,
+                                "open": float(row["open"]),
+                                "high": float(row["high"]),
+                                "low": float(row["low"]),
+                                "close": float(row["close"]),
+                                "volume": float(row.get("volume", 0) or 0)
+                            }
+                        except (ValueError, KeyError):
+                            continue
         except Exception as e:
             print(f"⚠ [{filepath.name}] Ошибка чтения CSV: {e}")
 
@@ -205,9 +266,23 @@ async def main_async():
     print(f"  Время запуска: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
     print("=" * 65)
 
+    # 1. Быстрая предварительная очистка файлов от свечей >48ч
+    pruned_init = prune_all_existing_history(window_hours)
+    if pruned_init > 0:
+        print(f"🧹 Очистка старых данных: проверено {pruned_init} файлов (оставлено ≤48ч)")
+
     ssid = load_ssid()
     if not ssid:
         print("❌ SSID не найден в ~/.po_ssid или config.json")
+        return
+
+    if not PocketOptionAsync:
+        print("\n❌ [ОШИБКА] Библиотека 'BinaryOptionsToolsV2' не найдена.")
+        print("   Скрипт запущен через системный python3 вместо виртуального окружения (venv).")
+        print("   Пожалуйста, запустите скрипт через venv:")
+        print("     ./venv/bin/python3 download_history.py")
+        print("   или активируйте venv перед запуском:")
+        print("     source venv/bin/activate && python3 download_history.py\n")
         return
 
     otc_pairs = []

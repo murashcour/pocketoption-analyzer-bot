@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import sys
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -53,8 +54,12 @@ def analyze_csv_candles(filepath: Path, cfg: dict, window_hours: float = 48.0) -
     candles = []
     try:
         with open(filepath, "r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
+            header = f.readline()
+            if not header:
+                return 0, 0
+            fieldnames = [c.strip() for c in header.strip().split(",")]
+            tail = deque(f, maxlen=max_candles + 600)
+            for row in csv.DictReader(tail, fieldnames=fieldnames):
                 raw_ts = row.get("timestamp")
                 dt = parse_candle_timestamp(raw_ts)
                 if dt and dt < cutoff:

@@ -11,6 +11,7 @@ import logging
 import os
 import sys
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -40,12 +41,16 @@ logging.getLogger().disabled = True
 
 
 def load_candles(csv_path: Path, cutoff: datetime, max_candles: int) -> list:
-    """RU: Загрузка свечей из CSV с фильтрацией по 48ч окну."""
+    """RU: Загрузка свечей из CSV с фильтрацией по 48ч окну (быстрое чтение с хвоста)."""
     candles = []
     try:
         with open(csv_path, "r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
+            header = f.readline()
+            if not header:
+                return []
+            fieldnames = [c.strip() for c in header.strip().split(",")]
+            tail = deque(f, maxlen=max_candles + 600)
+            for row in csv.DictReader(tail, fieldnames=fieldnames):
                 raw_ts = row.get("timestamp")
                 dt = parse_candle_timestamp(raw_ts)
                 if dt and dt < cutoff:

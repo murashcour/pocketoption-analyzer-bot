@@ -14,6 +14,7 @@ import csv
 import json
 import os
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
@@ -230,21 +231,25 @@ async def download_history_candles(client, pair: str, count: int = 400) -> int:
         if os.path.exists(filename):
             try:
                 with open(filename, "r", encoding="utf-8") as f:
-                    for row in csv.DictReader(f):
-                        raw_ts = row.get("timestamp")
-                        dt = parse_candle_timestamp(raw_ts)
-                        if dt and dt < cutoff:
-                            continue
-                        key = dt.isoformat() if dt else str(raw_ts)
-                        existing_rows[key] = {
-                            "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
-                            "raw_ts": raw_ts,
-                            "open": float(row["open"]),
-                            "high": float(row["high"]),
-                            "low": float(row["low"]),
-                            "close": float(row["close"]),
-                            "volume": float(row.get("volume", 0) or 0)
-                        }
+                    header = f.readline()
+                    if header:
+                        fieldnames = [c.strip() for c in header.strip().split(",")]
+                        tail = deque(f, maxlen=max_candles + 600)
+                        for row in csv.DictReader(tail, fieldnames=fieldnames):
+                            raw_ts = row.get("timestamp")
+                            dt = parse_candle_timestamp(raw_ts)
+                            if dt and dt < cutoff:
+                                continue
+                            key = dt.isoformat() if dt else str(raw_ts)
+                            existing_rows[key] = {
+                                "dt": dt or datetime.min.replace(tzinfo=timezone.utc),
+                                "raw_ts": raw_ts,
+                                "open": float(row["open"]),
+                                "high": float(row["high"]),
+                                "low": float(row["low"]),
+                                "close": float(row["close"]),
+                                "volume": float(row.get("volume", 0) or 0)
+                            }
             except Exception:
                 pass
 
@@ -381,7 +386,12 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool
             candles = []
             try:
                 with open(fpath, "r", encoding="utf-8") as f:
-                    for row in csv.DictReader(f):
+                    header = f.readline()
+                    if not header:
+                        continue
+                    fieldnames = [c.strip() for c in header.strip().split(",")]
+                    tail = deque(f, maxlen=history_min + 600)
+                    for row in csv.DictReader(tail, fieldnames=fieldnames):
                         raw_ts = row.get("timestamp")
                         dt = parse_candle_timestamp(raw_ts)
                         if dt and dt < cutoff:
