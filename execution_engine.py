@@ -20,7 +20,11 @@ import signal
 import time
 from typing import List, Optional, Tuple
 
-from BinaryOptionsToolsV2 import PocketOptionError
+try:
+    from BinaryOptionsToolsV2 import PocketOptionError
+except ImportError:
+    class PocketOptionError(Exception):
+        pass
 from candles import get_close
 from config_manager import CFG, STOP_FLAG, logger
 from market_data import (
@@ -82,6 +86,46 @@ def get_martingale_steps(balance: float, double_mode: bool = False) -> List[floa
         return [round(start * (CFG.get("adaptive_multiplier", 1.3) ** i), 2)
                 for i in range(int(CFG.get("adaptive_max_steps", 13)))]
     return _old_get_martingale_steps(balance, double_mode)
+
+
+def calc_drawdown_threshold(
+    ref_balance: float,
+    balance: Optional[float] = None,
+    double_mode: bool = False
+) -> Tuple[float, float, str]:
+    """
+    RU: Расчет максимального лимита просадки и критического порога баланса.
+        В режиме 'usd' / 'risk':
+            Сумма полного риска серии мартингейла + 30% буфер (на отыгрыш).
+            Для 13 шагов x1.3: риск 97.63 + 30% = 126.92.
+            При Ref=200: порог = 200 - 126.92 = 73.08.
+            При Ref=220: порог = 220 - 126.92 = 93.08.
+        В режиме 'percent':
+            Процентная просадка от Ref (для крупных балансов).
+            Порог = Ref * (1 - max_drawdown_percent / 100).
+    EN: Calculate drawdown limit and balance threshold.
+    Returns: (max_drawdown_limit, drawdown_threshold, mode_description)
+    """
+    mode = CFG.get("drawdown_mode", "usd")
+
+    if mode in ("usd", "risk"):
+        steps = get_martingale_steps(ref_balance, double_mode=double_mode)
+        total_risk = round(sum(steps), 2)
+        buffer_pct = float(CFG.get("drawdown_buffer_percent", 30.0))
+        max_limit = round(total_risk * (1.0 + buffer_pct / 100.0), 2)
+        threshold = round(max(0.0, ref_balance - max_limit), 2)
+        desc = f"риск ${total_risk:.2f} + {buffer_pct:.0f}% = ${max_limit:.2f}"
+        return max_limit, threshold, desc
+    else:
+        pct = float(
+            CFG.get("max_drawdown_percent_double", 50)
+            if double_mode
+            else CFG.get("max_drawdown_percent", 30)
+        )
+        max_limit = round(ref_balance * pct / 100.0, 2)
+        threshold = round(max(0.0, ref_balance - max_limit), 2)
+        desc = f"{pct:.1f}% (${max_limit:.2f})"
+        return max_limit, threshold, desc
 
 
 def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:

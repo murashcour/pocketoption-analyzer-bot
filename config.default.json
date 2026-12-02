@@ -151,6 +151,8 @@
   "flip_core_atr_period": 14,
   "flip_core_atr_mult": 1.0,
   "drawdown_mode": "usd",
+  "drawdown_buffer_percent": 30.0,
+  "drawdown_action": "stop",
   "max_drawdown_usd_per_steps": {
     "4": 24.91,
     "5": 58.49,

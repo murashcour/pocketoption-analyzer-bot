@@ -80,8 +80,11 @@ DEFAULT_CONFIG = {
     "skip_before_change_minus": 2,
     "payout_recheck_sec": 600,
     "max_drawdown_percent": 30,
+    "drawdown_mode": "usd",                 # usd (полный риск серии + 30%) / percent (% от Ref)
+    "drawdown_buffer_percent": 30.0,        # +30% буфер к риску серии для отыгрыша
+    "drawdown_action": "stop",              # stop при просадке после серии / pause
     "drawdown_pause_sec": 1800,
-    "drawdown_max_count": 3,
+    "drawdown_max_count": 1,
     "max_runtime_hours": 24,
     "max_error_streak": 5,
     "pause_after_losses": 4,
@@ -341,8 +344,10 @@ MENU_CATEGORIES = {
     "3": {
         "title": "🛡️ [3] РИСК-МЕНЕДЖМЕНТ И ЛИМИТЫ (Safety & Stop-Loss)",
         "fields": [
-            ("max_drawdown_percent", "Максимальная просадка депозита (%)"),
-            ("drawdown_mode", "Режим просадки (usd / percent)"),
+            ("drawdown_mode", "Режим просадки (usd = риск лестницы + 30% / percent = % от Ref)"),
+            ("drawdown_buffer_percent", "Буфер к риску лестницы (%)"),
+            ("drawdown_action", "Действие при просадке (stop / pause)"),
+            ("max_drawdown_percent", "Максимальная просадка в режиме percent (%)"),
             ("drawdown_pause_sec", "Пауза при просадке (сек)"),
             ("max_trades_enabled", "Автостоп по количеству сделок (True/False)"),
             ("max_trades_count", "Лимит сделок до автостопа"),

@@ -167,12 +167,15 @@ def render_hud(
         lines.append(_line(f"PnL (старт): {pnl_color}{pnl_str}{RESET}"))
     lines.append(_line(f"Ref:         ${ref_balance:.2f}"))
     if ref_balance > 0:
-        if balance < ref_balance:
+        cushion = max(0.0, balance - drawdown_threshold)
+        if drawdown_threshold > 0 and balance <= drawdown_threshold:
+            dd_line = f"{RED}${drawdown_threshold:.2f} (ПРОСАДКА! СТОП){RESET}"
+        elif balance < ref_balance:
             dd_pct = ((ref_balance - balance) / ref_balance) * 100
-            dd_line = f"{RED}${drawdown_threshold:.2f} (-{dd_pct:.1f}%){RESET}"
+            dd_line = f"{YELLOW}${drawdown_threshold:.2f} (-{dd_pct:.1f}%, запас ${cushion:.2f}){RESET}"
         else:
             surplus = ((balance - ref_balance) / ref_balance) * 100
-            dd_line = f"{GREEN}${drawdown_threshold:.2f} (+{surplus:.1f}% запас){RESET}"
+            dd_line = f"{GREEN}${drawdown_threshold:.2f} (+{surplus:.1f}%, запас ${cushion:.2f}){RESET}"
     else:
         dd_line = f"${drawdown_threshold:.2f}"
     lines.append(_line(f"Просадка:    {dd_line}"))

@@ -155,12 +155,16 @@ def main():
 
     dd = data.get("drawdown_threshold", 0)
     dd_pct = data.get("drawdown_pct", 0)
-    if dd_pct < 0:
-        dd_disp = f"{GREEN}${dd:.2f} (+{abs(dd_pct):.1f}% запас){RESET}"
+    bal = data.get("balance", 0)
+    cushion = max(0.0, bal - dd)
+    if dd > 0 and bal <= dd:
+        dd_disp = f"{RED}${dd:.2f} (ПРОСАДКА! СТОП){RESET}"
+    elif dd_pct < 0:
+        dd_disp = f"{GREEN}${dd:.2f} (+{abs(dd_pct):.1f}%, запас ${cushion:.2f}){RESET}"
     elif dd_pct > 0:
-        dd_disp = f"{RED}${dd:.2f} (-{dd_pct:.1f}%){RESET}"
+        dd_disp = f"{YELLOW}${dd:.2f} (-{dd_pct:.1f}%, запас ${cushion:.2f}){RESET}"
     else:
-        dd_disp = f"${dd:.2f} (0.0%)"
+        dd_disp = f"{GREEN}${dd:.2f} (запас ${cushion:.2f}){RESET}"
     lines.append(_line(f"Просадка:    {dd_disp}"))
 
     next_ref = data.get("next_ref", 0)

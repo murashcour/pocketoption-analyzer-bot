@@ -123,6 +123,7 @@ from execution_engine import (
     _open_step_chase,
     _wait_close,
     check_win_safe,
+    calc_drawdown_threshold,
     get_martingale_steps,
     run_averaging_series,
     run_martingale_series,
@@ -379,7 +380,11 @@ class Trader:
             try:
                 await self.state.update_trade_stats_from_closed(client)
                 _bal_now = float(await client.balance())
-                _threshold = self.reference_balance * (1 - CFG["max_drawdown_percent"] / 100)
+                _lim, _threshold, _desc = calc_drawdown_threshold(
+                    self.reference_balance,
+                    _bal_now,
+                    double_mode=getattr(self.state, "double_mode_active", False),
+                )
                 _next_ref = get_next_reference_step(self.reference_balance)
 
                 if HUD_AVAILABLE and save_hud_to_json is not None:
@@ -395,6 +400,61 @@ class Trader:
                 logger.error(f"PATCH_017: hud_updater ERROR: {e}")
             await asyncio.sleep(10)
         logger.info("PATCH_017: _hud_updater остановлен")
+
+    async def _check_drawdown(self, client, balance: Optional[float] = None) -> bool:
+        """
+        RU: Проверка просадки после окончания серии.
+            Считает лимит по полному риску серии мартингейла + 30% буфер (режим usd/risk)
+            либо процент от Reference баланса (режим percent).
+            Возвращает True, если просадка превышена и бота нужно остановить.
+        EN: Post-series drawdown verification against dynamic risk limit.
+            Returns True if drawdown threshold is breached and trading must stop.
+        """
+        try:
+            current_balance = balance if balance is not None else float(await client.balance())
+            if current_balance < 0:
+                logger.warning(f"⚠️ Баланс отрицательный (${current_balance:.2f}) — вероятно, баг API.")
+                return False
+            elif current_balance > self.reference_balance * 3:
+                logger.warning(f"⚠️ Баланс подозрительно большой (${current_balance:.2f}) — пропускаю проверку.")
+                return False
+
+            _new_ref = get_reference_step(current_balance)
+            if _new_ref > self.reference_balance:
+                _old_ref = self.reference_balance
+                self.reference_balance = _new_ref
+                logger.info(f"📈 Reference обновлён: ${_old_ref:.0f} → ${_new_ref:.0f}")
+
+            _lim, _threshold, _desc = calc_drawdown_threshold(
+                self.reference_balance,
+                current_balance,
+                double_mode=getattr(self.state, "double_mode_active", False)
+            )
+
+            if current_balance <= _threshold:
+                self.drawdown_count += 1
+                dd_val = self.reference_balance - current_balance
+                logger.warning(
+                    f"\n🛑 ПРОСАДКА #{self.drawdown_count}: Баланс ${current_balance:.2f} ≤ порога ${_threshold:.2f}! "
+                    f"(Ref: ${self.reference_balance:.2f}, просадка ${dd_val:.2f} ≥ допустимого лимита ${_lim:.2f} [{_desc}])"
+                )
+                action = CFG.get("drawdown_action", "stop")
+                max_count = CFG.get("drawdown_max_count", 1)
+                if action == "stop" or self.drawdown_count >= max_count:
+                    logger.error(
+                        f"🛑 [СТОП] Достигнут критический уровень просадки (${current_balance:.2f} ≤ ${_threshold:.2f}) — СТОП"
+                    )
+                    return True
+
+                pause_sec = CFG.get("drawdown_pause_sec", 1800)
+                logger.info(f"⏸ Пауза при просадке {pause_sec//60} мин...")
+                await self.stopper.sleep(pause_sec)
+                self.reference_balance = current_balance
+                logger.info(f"✅ После паузы. Новый reference: ${self.reference_balance:.2f}")
+                return False
+        except Exception as e:
+            logger.debug(f"Ошибка проверки просадки: {e}")
+        return False
 
     async def run(self):
         """RU: Внешний цикл повторных подключений (до 10 раз). / EN: Outer reconnection supervisor (up to 10 attempts)."""
@@ -433,21 +493,16 @@ class Trader:
         self.reference_balance = get_reference_step(balance)
         self.drawdown_count = 0
 
-        _dd_mode_init = CFG.get("drawdown_mode", "percent")
-        if _dd_mode_init == "usd":
-            _mm_init = CFG.get("martingale_mode", "classic")
-            _steps_init = int(CFG.get("geometric_max_steps" if _mm_init == "geometric" else "martingale_steps_count", 5))
-            _tbl_init = CFG.get("max_drawdown_usd_per_steps", {})
-            _lim_init = float(_tbl_init.get(str(_steps_init), 58.49))
-            logger.info(
-                f"🛡 Защита от просадки: ${_lim_init:.2f} (USD, {_steps_init} шагов), "
-                f"пауза {CFG['drawdown_pause_sec']//60} мин, макс {CFG['drawdown_max_count']} просадок"
-            )
-        else:
-            logger.info(
-                f"🛡 Защита от просадки: {CFG['max_drawdown_percent']}%, "
-                f"пауза {CFG['drawdown_pause_sec']//60} мин, макс {CFG['drawdown_max_count']} просадок"
-            )
+        _lim_init, _thresh_init, _desc_init = calc_drawdown_threshold(
+            self.reference_balance,
+            balance,
+            double_mode=False
+        )
+        logger.info(
+            f"🛡 Защита от просадки: ${_lim_init:.2f} ({_desc_init}), "
+            f"порог баланса: ${_thresh_init:.2f} при Ref=${self.reference_balance:.2f}, "
+            f"действие: {CFG.get('drawdown_action', 'stop')}"
+        )
 
         # [Arena.ai Agent / Патч: Быстрый бэктест по 48ч истории свечей при старте]
         if CFG.get("pair_stats_enabled", True):
@@ -544,60 +599,35 @@ class Trader:
                         await self.state.update_trade_stats_on_stop(client, self.start_time)
                     break
 
-                # RU: Контроль максимальной просадки депозита / EN: Maximum drawdown guard
+                # RU: Контроль Reference полки и проверка просадки между сериями
+                # EN: Reference shelf update and pre-series drawdown guard
                 try:
                     current_balance = float(await client.balance())
-                    if current_balance < 0:
-                        logger.warning(f"⚠️ Баланс отрицательный (${current_balance:.2f}) — вероятно, баг API.")
-                    elif current_balance > self.reference_balance * 3:
-                        logger.warning(f"⚠️ Баланс подозрительно большой (${current_balance:.2f}) — пропускаю проверку.")
-                    else:
+                    if 0 <= current_balance <= self.reference_balance * 3:
                         _new_ref = get_reference_step(current_balance)
                         if _new_ref > self.reference_balance:
                             _old_ref = self.reference_balance
                             self.reference_balance = _new_ref
                             logger.info(f"📈 Reference обновлён: ${_old_ref:.0f} → ${_new_ref:.0f}")
 
-                        _dd_mode = CFG.get("drawdown_mode", "percent")
-                        _dd_val = self.reference_balance - current_balance
-                        _dd_hit = False
-                        _dd_limit = 0.0
-                        if _dd_mode == "usd":
-                            _mm_dd = CFG.get("martingale_mode", "classic")
-                            _steps = int(CFG.get("geometric_max_steps" if _mm_dd == "geometric" else "martingale_steps_count", 5))
-                            _table = CFG.get("max_drawdown_usd_per_steps", {})
-                            _dd_limit = float(_table.get(str(_steps), 58.49))
-                            if _dd_val >= _dd_limit:
-                                _dd_hit = True
-                        else:
-                            _dd_pct = CFG.get("max_drawdown_percent_double", 50) if getattr(self.state, "double_mode_active", False) else CFG.get("max_drawdown_percent", 30)
-                            _dd_limit = self.reference_balance * _dd_pct / 100.0
-                            if _dd_val >= _dd_limit:
-                                _dd_hit = True
-
-                        if _dd_hit:
-                            self.drawdown_count += 1
-                            logger.warning(
-                                f"🛑 ПРОСАДКА #{self.drawdown_count} ({_dd_mode}): "
-                                f"${self.reference_balance:.2f} → ${current_balance:.2f} (${_dd_val:.2f} ≥ ${_dd_limit:.2f})"
-                            )
-                            if self.drawdown_count >= CFG["drawdown_max_count"]:
-                                logger.error(f"🛑 Достигнут лимит просадок ({CFG['drawdown_max_count']}) — СТОП")
+                        # Проверяем просадку перед открытием нового цикла (когда нет активной серии)
+                        is_between_series = getattr(self.state, "adaptive_step", 1) == 1 and getattr(self.state, "adaptive_series_pnl", 0.0) == 0.0
+                        if is_between_series:
+                            if await self._check_drawdown(client, current_balance):
                                 return
-                            pause_sec = CFG["drawdown_pause_sec"]
-                            logger.info(f"⏸ Пауза {pause_sec//60} мин...")
-                            await self.stopper.sleep(pause_sec)
-                            self.reference_balance = current_balance
-                            logger.info(f"✅ После паузы. Новый reference: ${self.reference_balance:.2f}")
                 except Exception as e:
-                    logger.debug(f"Ошибка проверки просадки: {e}")
+                    logger.debug(f"Ошибка проверки баланса перед входом: {e}")
 
                 # RU: Отображение карточки HUD каждые 5 минут / EN: HUD card render every 5 mins
                 if time.time() - self.last_status_show >= 300:
                     try:
                         await self.state.update_trade_stats_from_closed(client)
                         _bal_now = float(await client.balance())
-                        _threshold = self.reference_balance * (1 - CFG["max_drawdown_percent"] / 100)
+                        _lim, _threshold, _desc = calc_drawdown_threshold(
+                            self.reference_balance,
+                            _bal_now,
+                            double_mode=getattr(self.state, "double_mode_active", False)
+                        )
                         _next_ref = get_next_reference_step(self.reference_balance)
 
                         if HUD_AVAILABLE and save_hud_to_json is not None:
@@ -730,11 +760,16 @@ class Trader:
                     self.state.on_win()
                     logger.info(f"✅ Серия плюс — остаёмся на {pair}")
                     self.consecutive_losses = 0
+                    if await self._check_drawdown(client):
+                        return
                 elif is_win is False:
                     self.state.on_loss()
                     self.consecutive_losses += 1
                     logger.info(f"❌ Серия минус (подряд: {self.consecutive_losses}/{self.max_consecutive_losses}) — смена пары")
                     self.state.change_pair("серия минус")
+
+                    if await self._check_drawdown(client):
+                        return
 
                     if self.consecutive_losses >= self.max_consecutive_losses:
                         pause_min = self.pause_after_losses_sec // 60
