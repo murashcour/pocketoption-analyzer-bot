@@ -777,6 +777,12 @@ class Trader:
                         await self.stopper.sleep(self.pause_after_losses_sec)
                         self.consecutive_losses = 0
                         logger.info("✅ Пауза окончена — продолжаю")
+                elif is_win == "SKIPPED":
+                    # RU: Сделка не была открыта (payout изменился/ошибка API) — не является минусом серии!
+                    logger.info("   🔄 Вход отменён (payout изменился или API) — смена пары без минуса серии")
+                    self.state.change_pair("вход отменен (payout)")
+                    await self.stopper.sleep(1)
+                    continue
                 else:
                     # is_win is None: шаг серии выполнен, серия продолжается в следующем цикле
                     logger.info(f"   🔄 Серия продолжается (Шаг {self.state.adaptive_step}, PnL: ${self.state.adaptive_series_pnl:+.2f})")

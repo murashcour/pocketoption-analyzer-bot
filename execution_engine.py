@@ -732,8 +732,10 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
 
         deal = await _open_deal_raw(client, pair, 0, signal, [cur_bet], stopper, safe_entry, state)
         if deal is None:
-            logger.info(f"❌ [ADAPTIVE] Сделка шага {cur_step} не открыта — пропуск")
-            return False
+            logger.info(f"❌ [ADAPTIVE] Сделка шага {cur_step} не открыта — отмена входа (payout/ошибка)")
+            if state is not None:
+                state.on_skip()
+            return "SKIPPED"
         deal["step"] = cur_step
 
         await _wait_close(deal, stopper, state, client)
@@ -753,14 +755,15 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 is_win = False
                 deal_profit = -cur_bet
 
+            # Фиксируем сделку в статистике только если _wait_close не смог её зафиксировать
+            if state is not None:
+                state.record_trade(is_win, cur_step)
+
         if is_win:
             win_profit = float(deal_profit) if deal_profit and deal_profit > 0 else round(cur_bet * 0.90, 2)
             state.adaptive_series_pnl += win_profit
             state.adaptive_series_trades += 1
             state.last_delta = win_profit
-            state.win_trades += 1
-            state.total_trades += 1
-            state.wins_by_attempt[cur_step] = state.wins_by_attempt.get(cur_step, 0) + 1
 
             # RU: Если совокупный профит серии положителен — серия закрыта WIN, сброс на шаг 1
             # EN: If cumulative series PnL > threshold -> series closed as WIN, reset to step 1
@@ -788,8 +791,6 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             state.adaptive_series_pnl -= loss_amount
             state.adaptive_series_trades += 1
             state.last_delta = -loss_amount
-            state.loss_trades += 1
-            state.total_trades += 1
             old_step = state.adaptive_step
             state.adaptive_step += 1
 
@@ -860,8 +861,14 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             current_pair, deal = res
 
         if deal is None:
-            logger.info(f"❌ {step_num}-я не открыта — серия закрыта")
-            return False
+            if step_num == 1:
+                logger.info("❌ 1-я не открыта (payout/отмена) — пропуск без фиксации минуса")
+                if state is not None:
+                    state.on_skip()
+                return "SKIPPED"
+            else:
+                logger.info(f"❌ {step_num}-я не открыта — серия закрыта")
+                return False
 
         await _wait_close(deal, stopper, state, client)
         if stopper.requested():
@@ -919,8 +926,10 @@ async def run_averaging_series(client, pair: str, signal: str, stopper: StopChec
 
     deal = await _open_deal_raw(client, pair, 0, signal, [bet], stopper, entry_price, state)
     if deal is None:
-        logger.warning("   ⚠ Не удалось открыть 1-ю — стоп")
-        return False
+        logger.warning("   ⚠ Не удалось открыть 1-ю — пропуск без минуса")
+        if state is not None:
+            state.on_skip()
+        return "SKIPPED"
     deals.append(deal)
     trade_ids.append(deal["id"])
     logger.info(f"   📈 [1/{max_steps}] Открыл ${bet:.2f} {direction_str}")
