@@ -44,7 +44,8 @@ class TraderState:
         self.loss_trades = 0
         self.ties = 0
 
-        self.wins_by_attempt = {i: 0 for i in range(1, 14)}
+        self.max_steps: int = int(CFG.get("adaptive_max_steps", CFG.get("geometric_max_steps", CFG.get("martingale_steps_count", 13))))
+        self.wins_by_attempt = {i: 0 for i in range(1, self.max_steps + 1)}
         self.start_timestamp = 0.0
         self.start_balance = 0.0
 
@@ -250,13 +251,14 @@ class TraderState:
         wr = (self.total_wins / self.total_series * 100) if self.total_series else 0.0
         _denom = self.win_trades + self.loss_trades
         trade_wr = (self.win_trades / _denom * 100) if _denom > 0 else 0.0
+        att_str = ", ".join(f"{k}:{self.wins_by_attempt.get(k, 0)}" for k in range(1, self.max_steps + 1))
         lines = [
             f"📊 ИТОГИ:",
             f"   Серий: {self.total_series} (✅ {self.total_wins} / ❌ {self.total_losses})",
             f"   Winrate (серии): {wr:.1f}%",
             f"   Сделок: {self.total_trades} (✅ {self.win_trades} / ❌ {self.loss_trades} / ⚪ {self.ties})",
             f"   Winrate (сделки): {trade_wr:.1f}%",
-            f"   По попыткам: 1:{self.wins_by_attempt.get(1, 0)}, 2:{self.wins_by_attempt.get(2, 0)}, 3:{self.wins_by_attempt.get(3, 0)}, 4:{self.wins_by_attempt.get(4, 0)}",
+            f"   По попыткам: {att_str}",
             f"   Пропусков: {self.total_skips}",
             f"   Смен пар: {self.total_pair_changes}",
         ]

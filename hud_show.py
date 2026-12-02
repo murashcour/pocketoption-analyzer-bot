@@ -169,13 +169,29 @@ def main():
     lines.append("╠" + "═" * (W + 2) + "╣")
 
     att = data.get("wins_by_attempt", {})
-    if att:
-        items = []
-        for k in range(1, 14):
-            val = att.get(str(k), att.get(k, 0))
-            if val > 0 or k <= 4:
-                items.append(f"{k}:{val}")
-        lines.append(_line(f"По попыткам: {', '.join(items)}"))
+    max_steps = data.get("adaptive_max_steps", None)
+    if not max_steps:
+        try:
+            from config_manager import CFG
+            max_steps = int(CFG.get("adaptive_max_steps", CFG.get("geometric_max_steps", CFG.get("martingale_steps_count", 13))))
+        except Exception:
+            max_steps = max([int(k) for k in att.keys()] + [13]) if att else 13
+
+    if att or max_steps:
+        items = [f"{k}:{att.get(str(k), att.get(k, 0))}" for k in range(1, max_steps + 1)]
+        prefix1 = "По попыткам: "
+        prefix2 = "             "
+        cur = prefix1
+        for it in items:
+            sep = ", " if cur not in (prefix1, prefix2) else ""
+            candidate = cur + sep + it
+            if _display_width(candidate) <= W:
+                cur = candidate
+            else:
+                lines.append(_line(cur))
+                cur = prefix2 + it
+        if cur.strip():
+            lines.append(_line(cur))
 
     # [Arena.ai Agent / Патч: Отображение статуса активной серии и шага]
     cur_series = data.get("current_series", data.get("total_series", 0) + 1)

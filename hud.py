@@ -181,13 +181,29 @@ def render_hud(
     lines.append("╠" + "═" * (W + 2) + "╣")
 
     att = getattr(state, "wins_by_attempt", {})
-    if att:
-        items = []
-        for k in range(1, 14):
-            val = att.get(k, att.get(str(k), 0))
-            if val > 0 or k <= 4:
-                items.append(f"{k}:{val}")
-        lines.append(_line(f"По попыткам: {', '.join(items)}"))
+    max_steps = getattr(state, "max_steps", None)
+    if not max_steps:
+        try:
+            from config_manager import CFG
+            max_steps = int(CFG.get("adaptive_max_steps", CFG.get("geometric_max_steps", CFG.get("martingale_steps_count", 13))))
+        except Exception:
+            max_steps = max([int(k) for k in att.keys()] + [13]) if att else 13
+
+    if att or max_steps:
+        items = [f"{k}:{att.get(k, att.get(str(k), 0))}" for k in range(1, max_steps + 1)]
+        prefix1 = "По попыткам: "
+        prefix2 = "             "
+        cur = prefix1
+        for it in items:
+            sep = ", " if cur not in (prefix1, prefix2) else ""
+            candidate = cur + sep + it
+            if _display_width(candidate) <= W:
+                cur = candidate
+            else:
+                lines.append(_line(cur))
+                cur = prefix2 + it
+        if cur.strip():
+            lines.append(_line(cur))
 
     # [Arena.ai Agent / Патч: Статус активной серии и адаптивной лестницы]
     cur_series = state.total_series + 1
@@ -250,6 +266,17 @@ def save_hud_to_json(
         start_tz_str = ""
         uptime_str = "-"
 
+    max_steps = getattr(state, "max_steps", None)
+    if not max_steps:
+        try:
+            from config_manager import CFG
+            max_steps = int(CFG.get("adaptive_max_steps", CFG.get("geometric_max_steps", CFG.get("martingale_steps_count", 13))))
+        except Exception:
+            max_steps = 13
+
+    att_dict = getattr(state, "wins_by_attempt", {})
+    export_attempts = {k: att_dict.get(k, att_dict.get(str(k), 0)) for k in range(1, max_steps + 1)}
+
     data = {
         "timestamp": time.time(),
         "pnl": round(pnl, 2),
@@ -275,13 +302,13 @@ def save_hud_to_json(
         "next_ref": round(next_ref, 2),
         "total_skips": state.total_skips,
         "total_pair_changes": state.total_pair_changes,
-        "wins_by_attempt": getattr(state, "wins_by_attempt", {}),
+        "wins_by_attempt": export_attempts,
         "max_trades": getattr(state, "max_trades", None),
         # [Arena.ai Agent / Метрики адаптивной лестницы]
         "current_series": state.total_series + 1,
         "series_step": getattr(state, "adaptive_series_trades", 0) + 1,
         "adaptive_step": getattr(state, "adaptive_step", 1),
-        "adaptive_max_steps": 13,
+        "adaptive_max_steps": max_steps,
         "adaptive_bet": getattr(state, "adaptive_bet", 1.0),
         "adaptive_series_pnl": getattr(state, "adaptive_series_pnl", 0.0),
         "adaptive_series_trades": getattr(state, "adaptive_series_trades", 0),
