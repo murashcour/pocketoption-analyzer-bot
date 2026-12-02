@@ -153,21 +153,26 @@ def check_volatility(candles: List, price: float) -> Tuple[bool, str]:
 # EN: Adaptive expiration duration selection scaled by market ATR.
 # =====================================================================
 def get_adaptive_expiration(candles: List, price: float) -> int:
-    default = CFG.get("expiration", 60)
-    if CFG.get("adaptive_expiration_mode", "atr") != "atr":
-        return default
-    exp_min = CFG.get("expiration_min", 60)
-    exp_max = CFG.get("expiration_max", 300)
+    default = CFG.get("expiration", 30)
+    tf = int(CFG.get("flip_core_timeframe", CFG.get("timeframe", 30)))
+    exp_min = CFG.get("expiration_min", tf)
+    exp_max = CFG.get("expiration_max", tf * 3)
     atr_val = atr(candles, CFG.get("atr_period", 14))
     if atr_val is None or price <= 0:
         return default
     atr_pct = atr_val / price * 100
-    if atr_pct >= 0.05:
-        exp = 60
-    elif atr_pct >= 0.03:
-        exp = 120
-    elif atr_pct >= 0.015:
-        exp = 180
+    if tf <= 30:
+        if atr_pct >= 0.04:
+            exp = 30
+        elif atr_pct >= 0.02:
+            exp = 60
+        else:
+            exp = 90
     else:
-        exp = 240
+        if atr_pct >= 0.05:
+            exp = 60
+        elif atr_pct >= 0.03:
+            exp = 120
+        else:
+            exp = 180
     return max(exp_min, min(exp, exp_max))

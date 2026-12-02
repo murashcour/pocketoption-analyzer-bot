@@ -156,6 +156,15 @@ DEFAULT_CONFIG = {
     "adaptive_profit_threshold": 0.01,
     "flip_core_atr_period": 14,
     "flip_core_atr_mult": 1.0,
+    "flip_core_timeframe": 30,
+    "flip_core_signal_mode": "flip+reentry",
+    "flip_core_min_body_atr": 0.10,
+    "flip_core_shock_mult": 2.5,
+    "flip_core_chop_lookback": 3,
+    "flip_core_reentry_max_dist_atr": 0.8,
+    "flip_core_reentry_min_dist_atr": 0.1,
+    "flip_core_reentry_gap_bars": 2,
+    "no_signal_pause_sec": 2,
 }
 
 # =====================================================================
@@ -379,6 +388,7 @@ MENU_CATEGORIES = {
     "7": {
         "title": "⚡ [7] FLIP CORE EV+ (Smart Filters & Re-Entry)",
         "fields": [
+            ("flip_core_timeframe", "Рабочий таймфрейм свечей (сек, 30=30с, 60=1м)"),
             ("flip_core_signal_mode", "Режим сигналов (flipOnly / flip+reentry / reentryOnly)"),
             ("flip_core_atr_period", "Период ATR (по умолч. 14)"),
             ("flip_core_atr_mult", "Множитель ATR (по умолч. 1.0)"),

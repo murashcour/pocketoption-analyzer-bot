@@ -307,22 +307,26 @@ def detect_flip_and_reentry(
 
     signal_mode = cfg.get("flip_core_signal_mode", "flipOnly")
 
-    # 1. Первичный разворот Flip
+    # 1. Первичный разворот Flip (текущая свеча или недавняя 1-барная толерантность)
     is_flip_up = (prev_c < prev_ts and curr_c > curr_ts)
     is_flip_down = (prev_c > prev_ts and curr_c < curr_ts)
+
+    # 1-барная толерантность: если разворот произошел на предыдущей свече и тренд продолжается
+    if not is_flip_up and not is_flip_down and idx >= 2 and ts[idx - 2] is not None:
+        c2 = _cl(candles[idx - 2])
+        ts2 = ts[idx - 2]
+        if c2 < ts2 and prev_c > prev_ts and curr_c >= prev_c:
+            is_flip_up = True
+        elif c2 > ts2 and prev_c < prev_ts and curr_c <= prev_c:
+            is_flip_down = True
 
     # 2. Добор по тренду Re-Entry (откат к линии UT без её пробоя)
     is_reentry_up = False
     is_reentry_down = False
 
     if signal_mode in ("reentryOnly", "flip+reentry") and idx >= 2:
-        reentry_min_dist = float(cfg.get("flip_core_reentry_min_dist_atr", 0.10))
-        reentry_max_dist = float(cfg.get("flip_core_reentry_max_dist_atr", 0.50))
+        reentry_max_dist = float(cfg.get("flip_core_reentry_max_dist_atr", 0.80))
         reentry_gap = int(cfg.get("flip_core_reentry_gap_bars", 2))
-
-        # Дистанция до линии в долях ATR
-        dist_to_line = abs(curr_c - prev_ts) / max(EPS, curr_atr)
-        in_reentry_window = (reentry_min_dist <= dist_to_line <= reentry_max_dist)
 
         # Проверка паузы от последнего сигнала той же стороны
         gap_ok_buy = True
@@ -333,13 +337,21 @@ def detect_flip_and_reentry(
             if sig_side == "PUT" and (idx - sig_idx) < reentry_gap:
                 gap_ok_sell = False
 
-        # Re-Entry BUY: цена выше линии UT, откатила близко и отскакивает вверх (High растет)
-        if (curr_c > curr_ts and in_reentry_window and gap_ok_buy and _h(candles[idx]) > _h(candles[idx - 1])):
-            is_reentry_up = True
+        # Re-Entry BUY:
+        # Цена в аптренде (выше линии UT). Свеча откатила близко к линии (дистанция <= reentry_max_dist * ATR)
+        # и показала отскок (Close > Open или Close > prev_Close)
+        if (curr_c > curr_ts and prev_c > prev_ts and gap_ok_buy):
+            dist_to_line = (_l(candles[idx]) - prev_ts) / max(EPS, curr_atr)
+            if dist_to_line <= reentry_max_dist and (curr_c > _op(candles[idx]) or curr_c > prev_c):
+                is_reentry_up = True
 
-        # Re-Entry SELL: цена ниже линии UT, откатила близко и отскакивает вниз (Low падает)
-        if (curr_c < curr_ts and in_reentry_window and gap_ok_sell and _l(candles[idx]) < _l(candles[idx - 1])):
-            is_reentry_down = True
+        # Re-Entry SELL:
+        # Цена в даунтренде (ниже линии UT). Свеча откатила близко к линии (дистанция <= reentry_max_dist * ATR)
+        # и показала отскок (Close < Open или Close < prev_Close)
+        if (curr_c < curr_ts and prev_c < prev_ts and gap_ok_sell):
+            dist_to_line = (prev_ts - _h(candles[idx])) / max(EPS, curr_atr)
+            if dist_to_line <= reentry_max_dist and (curr_c < _op(candles[idx]) or curr_c < prev_c):
+                is_reentry_down = True
 
     # Диспетчеризация по выбранному режиму
     if signal_mode == "flipOnly":
@@ -386,8 +398,9 @@ async def full_analysis_flip_core(
     RU: Полный анализ Flip Core EV+ со всеми фильтрами качества.
     EN: Comprehensive Flip Core EV+ market analysis returning (signal, price, reason).
     """
-    # 1. Загрузка 1-минутных свечей (200 баров)
-    c1 = await fetch_candles(client, pair, 60, 200)
+    # 1. Загрузка свечей рабочего таймфрейма (дефолт 30с, 200 баров)
+    tf = int(cfg.get("flip_core_timeframe", cfg.get("timeframe", 30)))
+    c1 = await fetch_candles(client, pair, tf, 200)
     if not c1 or len(c1) < 50:
         return None, None, "NO_DATA"
 
@@ -430,7 +443,8 @@ async def full_analysis_flip_core(
     # =================================================================
 
     # Фильтр 1: Наклон линии UT Bot (Slope Filter)
-    if cfg.get("flip_core_use_slope_filter", True):
+    # Применяется для Re-Entry сигналов: подтверждает сохранение трендового направления линии
+    if cfg.get("flip_core_use_slope_filter", True) and "REENTRY" in trigger_type:
         slope_bars = int(cfg.get("flip_core_slope_bars", 1))
         if not check_slope(ts, curr_idx, raw_sig, slope_bars):
             logger.info(f"   [FLIP_CORE_EV+] {pair} {raw_sig} отклонен: неблагоприятный наклон UT line")
@@ -438,14 +452,14 @@ async def full_analysis_flip_core(
 
     # Фильтр 2: Минимальный размер тела свечи (Min Body Filter)
     if cfg.get("flip_core_use_min_body_filter", True):
-        min_body_atr = float(cfg.get("flip_core_min_body_atr", 0.15))
+        min_body_atr = float(cfg.get("flip_core_min_body_atr", 0.10))
         if not check_min_body(c1[curr_idx], curr_atr, min_body_atr):
             logger.info(f"   [FLIP_CORE_EV+] {pair} {raw_sig} отклонен: тело свечи < {min_body_atr}*ATR (доджи)")
             return None, price, "MIN_BODY_FILTER"
 
     # Фильтр 3: Анти-шип / анти-спайк (Shock Filter)
     if cfg.get("flip_core_use_shock_filter", True):
-        shock_mult = float(cfg.get("flip_core_shock_mult", 2.0))
+        shock_mult = float(cfg.get("flip_core_shock_mult", 2.5))
         if not check_shock(curr_tr, curr_atr, shock_mult):
             logger.info(f"   [FLIP_CORE_EV+] {pair} {raw_sig} отклонен: аномальная шпилька > {shock_mult}*ATR")
             return None, price, "SHOCK_SPIKE"

@@ -666,10 +666,10 @@ class Trader:
 
                     if self.state.on_skip() == "CHANGE_PAIR":
                         logger.info(f"   🔄 Нет сигнала на {pair} — ротация на следующую пару {self.state.current_pair()}")
-                        await self.stopper.sleep(2)
+                        await self.stopper.sleep(1)
                         continue
                     else:
-                        _pause = CFG.get("sr_cci_no_signal_pause_sec", 15) if CFG.get("strategy_mode") == "SR_CCI" else 5
+                        _pause = CFG.get("sr_cci_no_signal_pause_sec", 15) if CFG.get("strategy_mode") == "SR_CCI" else CFG.get("no_signal_pause_sec", 2)
                         logger.info(f"   ⏸ Нет сигнала на {pair} — жду {_pause}с")
                         await self.stopper.sleep(_pause)
                         continue

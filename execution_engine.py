@@ -166,16 +166,17 @@ async def _open_deal_raw(client, p: str, step_idx: int, sig: str, steps: list, s
             logger.warning(f"   ⚠ Payout слишком низкий ({live_payout}%) — отмена сделки.")
             return None
 
-        _expiration = CFG["expiration"]
-        if CFG.get("adaptive_expiration_enabled", False):
+        _expiration = CFG.get("expiration", 30)
+        if CFG.get("adaptive_expiration_enabled", True):
             try:
-                _c1_adapt = await fetch_candles(client, p, 60, 30)
+                tf = int(CFG.get("flip_core_timeframe", CFG.get("timeframe", 30)))
+                _c1_adapt = await fetch_candles(client, p, tf, 30)
                 if _c1_adapt and len(_c1_adapt) >= CFG.get("atr_period", 14) + 1:
                     _price_adapt = entry_price if entry_price > 0 else get_close(_c1_adapt[-1])
                     _expiration = get_adaptive_expiration(_c1_adapt, _price_adapt)
-                    logger.info(f"   ⏱ PATCH_039: экспирация {_expiration} сек (ATR)")
+                    logger.info(f"   ⏱ Адаптивная экспирация: {_expiration} сек (TF={tf}s, ATR)")
             except Exception as _e:
-                logger.debug(f"PATCH_039: adaptive error: {_e}")
+                logger.debug(f"adaptive error: {_e}")
 
         t0 = time.time()
         if sig == "CALL":
