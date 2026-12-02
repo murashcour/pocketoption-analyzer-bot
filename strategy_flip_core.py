@@ -398,8 +398,8 @@ async def full_analysis_flip_core(
     RU: Полный анализ Flip Core EV+ со всеми фильтрами качества.
     EN: Comprehensive Flip Core EV+ market analysis returning (signal, price, reason).
     """
-    # 1. Загрузка свечей рабочего таймфрейма (дефолт 30с, 200 баров)
-    tf = int(cfg.get("flip_core_timeframe", cfg.get("timeframe", 30)))
+    # 1. Загрузка свечей рабочего таймфрейма (дефолт 60с = 1м, 200 баров)
+    tf = int(cfg.get("flip_core_timeframe", cfg.get("timeframe", 60)))
     c1 = await fetch_candles(client, pair, tf, 200)
     if not c1 or len(c1) < 50:
         return None, None, "NO_DATA"

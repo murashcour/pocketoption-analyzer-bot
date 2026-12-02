@@ -166,10 +166,10 @@ async def _open_deal_raw(client, p: str, step_idx: int, sig: str, steps: list, s
             logger.warning(f"   ⚠ Payout слишком низкий ({live_payout}%) — отмена сделки.")
             return None
 
-        _expiration = CFG.get("expiration", 30)
+        _expiration = CFG.get("expiration", 60)
         if CFG.get("adaptive_expiration_enabled", True):
             try:
-                tf = int(CFG.get("flip_core_timeframe", CFG.get("timeframe", 30)))
+                tf = int(CFG.get("flip_core_timeframe", CFG.get("timeframe", 60)))
                 _c1_adapt = await fetch_candles(client, p, tf, 30)
                 if _c1_adapt and len(_c1_adapt) >= CFG.get("atr_period", 14) + 1:
                     _price_adapt = entry_price if entry_price > 0 else get_close(_c1_adapt[-1])

@@ -1,5 +1,5 @@
 {
-  "expiration": 30,
+  "expiration": 60,
   "base_percent": 1.0,
   "min_balance_for_percent": 100,
   "fixed_steps": [
@@ -54,8 +54,8 @@
   "max_trades_count": 1000,
   "adaptive_expiration_enabled": true,
   "adaptive_expiration_mode": "atr",
-  "expiration_min": 60,
-  "expiration_max": 300,
+  "expiration_min": 30,
+  "expiration_max": 120,
   "news_enabled": true,
   "news_importance_min": 2,
   "news_pre_pause_min": 10,
@@ -193,7 +193,7 @@
   "flip_core_reentry_max_stack": 3,
   "flip_core_reentry_min_dist_atr": 0.1,
   "flip_core_reentry_max_dist_atr": 0.8,
-  "flip_core_timeframe": 30,
+  "flip_core_timeframe": 60,
   "adaptive_expiration_min": 30,
-  "adaptive_expiration_max": 90
+  "adaptive_expiration_max": 120
 }
