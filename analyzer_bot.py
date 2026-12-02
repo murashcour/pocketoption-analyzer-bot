@@ -701,11 +701,11 @@ class Trader:
                         self.state.double_mode_active = True
                         self.state.double_pnl_start = last_delta
 
-                if is_win:
+                if is_win is True:
                     self.state.on_win()
                     logger.info(f"✅ Серия плюс — остаёмся на {pair}")
                     self.consecutive_losses = 0
-                else:
+                elif is_win is False:
                     self.state.on_loss()
                     self.consecutive_losses += 1
                     logger.info(f"❌ Серия минус (подряд: {self.consecutive_losses}/{self.max_consecutive_losses}) — смена пары")
@@ -717,6 +717,9 @@ class Trader:
                         await self.stopper.sleep(self.pause_after_losses_sec)
                         self.consecutive_losses = 0
                         logger.info("✅ Пауза окончена — продолжаю")
+                else:
+                    # is_win is None: шаг серии выполнен, серия продолжается в следующем цикле
+                    logger.info(f"   🔄 Серия продолжается (Шаг {self.state.adaptive_step}, PnL: ${self.state.adaptive_series_pnl:+.2f})")
 
                 self.error_streak = 0
 

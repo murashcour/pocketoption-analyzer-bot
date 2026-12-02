@@ -712,6 +712,9 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             state.adaptive_series_pnl += win_profit
             state.adaptive_series_trades += 1
             state.last_delta = win_profit
+            state.win_trades += 1
+            state.total_trades += 1
+            state.wins_by_attempt[cur_step] = state.wins_by_attempt.get(cur_step, 0) + 1
 
             # RU: Если совокупный профит серии положителен — серия закрыта WIN, сброс на шаг 1
             # EN: If cumulative series PnL > threshold -> series closed as WIN, reset to step 1
@@ -733,12 +736,14 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                     f"✅ [ADAPTIVE] WIN (+${win_profit:.2f}) | Откат стека: {old_step} → {state.adaptive_step} | "
                     f"След. ставка: ${state.adaptive_bet:.2f} | Серия PnL: ${state.adaptive_series_pnl:+.2f}"
                 )
-                return True
+                return None
         else:
             loss_amount = abs(float(deal_profit)) if deal_profit and deal_profit < 0 else cur_bet
             state.adaptive_series_pnl -= loss_amount
             state.adaptive_series_trades += 1
             state.last_delta = -loss_amount
+            state.loss_trades += 1
+            state.total_trades += 1
             old_step = state.adaptive_step
             state.adaptive_step += 1
 
@@ -758,7 +763,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                     f"❌ [ADAPTIVE] LOSS (-${loss_amount:.2f}) | Подъём стека: {old_step} → {state.adaptive_step} | "
                     f"След. ставка: ${state.adaptive_bet:.2f} | Серия PnL: ${state.adaptive_series_pnl:+.2f}"
                 )
-                return False
+                return None
 
     # -----------------------------------------------------------------
     # [DeepSeek / Исходный код: Классический мартингейл]
