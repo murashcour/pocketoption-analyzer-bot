@@ -20,6 +20,16 @@ from typing import List, Optional, Tuple
 from config_manager import BASE_DIR, CFG, logger
 from strategy_sr_cci import backtest_sr_cci
 
+try:
+    from strategy_flip_core import backtest_flip_core
+except ImportError:
+    backtest_flip_core = None
+
+try:
+    from strategy_classic import backtest_classic
+except ImportError:
+    backtest_classic = None
+
 # =====================================================================
 # [DeepSeek / Исходный код]
 # RU: Черный список низколиквидных и непредсказуемых OTC пар ("экзотика").
@@ -134,20 +144,42 @@ async def _ensure_good_payout(client, pair: str, step_name: str, state, stopper)
 
 
 # =====================================================================
-# [DeepSeek / Исходный код]
-# RU: Загрузка и обновление кеша статистики бэктестов по локальным CSV свечам.
-# EN: Load and periodically recalculate backtest winrates from historical CSV data.
+# [DeepSeek / Исходный код] + [Arena.ai Agent / Интеграция FlipCore и 48ч окна]
+# RU: Загрузка и обновление кеша статистики бэктестов по локальным CSV свечам (48ч).
+# EN: Load and periodically recalculate backtest winrates from historical CSV data (48h).
 # =====================================================================
-def _load_pair_stats(min_winrate: float = 50.0, filename: str = "pair_stats_sr_cci.json"):
-    p = os.path.join(BASE_DIR, filename)
+def _resolve_stats_file(strategy_mode: Optional[str] = None) -> str:
+    """RU: Определение актуального файла статистики по стратегии с fallback."""
+    strat = strategy_mode or CFG.get("strategy_mode", "FlipCore")
+    if strat == "FlipCore":
+        candidates = ["pair_stats_flip_core.json", "pair_stats.json", "pair_stats_flip_core_real.json", "pair_stats_sr_cci.json"]
+    elif strat == "SR_CCI":
+        candidates = ["pair_stats_sr_cci.json", "pair_stats.json", "pair_stats_classic.json"]
+    else:
+        candidates = ["pair_stats_classic.json", "pair_stats.json", "pair_stats_sr_cci.json"]
+
+    for cand in candidates:
+        if os.path.exists(os.path.join(BASE_DIR, cand)):
+            return cand
+    return candidates[0]
+
+
+def _load_pair_stats(min_winrate: float = 50.0, filename: Optional[str] = None):
+    target_file = filename or _resolve_stats_file()
+    p = os.path.join(BASE_DIR, target_file)
     if not os.path.exists(p):
-        logger.warning(f"{filename} не найден — торгуем без фильтра")
-        return {}
+        if target_file != "pair_stats.json" and os.path.exists(os.path.join(BASE_DIR, "pair_stats.json")):
+            target_file = "pair_stats.json"
+            p = os.path.join(BASE_DIR, target_file)
+        else:
+            logger.warning(f"📊 {target_file} не найден — фильтр по истории пока не активен")
+            return {}
+
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception as e:
-        logger.error(f"{filename} битый: {e} — без фильтра")
+        logger.error(f"❌ {target_file} битый: {e} — без фильтра")
         return {}
 
     good = {}
@@ -155,32 +187,55 @@ def _load_pair_stats(min_winrate: float = 50.0, filename: str = "pair_stats_sr_c
         wr = None
         if isinstance(st, dict):
             if "winrate" in st:
-                wr = st["winrate"]
+                wr = float(st["winrate"])
+            elif "wr" in st:
+                wr = float(st["wr"])
             elif "wins" in st and "losses" in st:
                 total = st["wins"] + st["losses"]
                 if total > 0:
-                    wr = (st["wins"] / total) * 100
+                    wr = (st["wins"] / total) * 100.0
         elif isinstance(st, (int, float)):
             wr = float(st)
 
         if wr is not None and wr >= min_winrate:
             good[pair] = wr
 
-    logger.info(f"📊 pair_stats: {len(good)}/{len(data)} пар с Winrate ≥ {min_winrate}%")
+    logger.info(f"📊 pair_stats [{target_file}]: {len(good)}/{len(data)} пар с Winrate ≥ {min_winrate:.1f}%")
     return good
 
 
-def update_sr_cci_stats_if_needed():
-    stats_path = os.path.join(BASE_DIR, "pair_stats_sr_cci.json")
+def get_pair_winrate(pair: str, strategy_mode: Optional[str] = None) -> Optional[float]:
+    """RU: Получение исторического WR для конкретной пары."""
+    stats = _load_pair_stats(0.0)
+    return stats.get(pair)
+
+
+def update_pair_stats_if_needed(strategy_mode: Optional[str] = None):
+    strat = strategy_mode or CFG.get("strategy_mode", "FlipCore")
+    if strat == "FlipCore":
+        stats_filename = "pair_stats_flip_core.json"
+    elif strat == "SR_CCI":
+        stats_filename = "pair_stats_sr_cci.json"
+    else:
+        stats_filename = "pair_stats_classic.json"
+
+    stats_path = os.path.join(BASE_DIR, stats_filename)
     history_dir = os.path.join(BASE_DIR, "history")
     history_real_dir = os.path.join(BASE_DIR, "history_real")
 
-    if os.path.exists(stats_path) and (time.time() - os.path.getmtime(stats_path)) < 5 * 3600:
-        logger.info("📊 pair_stats_sr_cci.json свежий — пропуск пересчёта")
+    recalc_interval = float(CFG.get("recalc_interval_sec", 18000))
+    if os.path.exists(stats_path) and (time.time() - os.path.getmtime(stats_path)) < recalc_interval:
+        logger.info(f"📊 {stats_filename} свежий — пропуск пересчёта")
         return
 
-    logger.info("🔄 Пересчёт статистики для SR_CCI...")
+    logger.info(f"🔄 Пересчёт статистики пар для стратегии {strat} по истории...")
     stats = {}
+
+    # Окно истории: history_window_hours (по умолчанию 48ч)
+    from datetime import datetime, timedelta, timezone
+    window_hours = float(CFG.get("history_window_hours", 48))
+    history_min = int(CFG.get("history_window_minutes", int(window_hours * 60)))
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
 
     for directory in [history_dir, history_real_dir]:
         if not os.path.exists(directory):
@@ -194,6 +249,14 @@ def update_sr_cci_stats_if_needed():
             try:
                 with open(fpath, "r", encoding="utf-8") as f:
                     for row in csv.DictReader(f):
+                        ts_str = row.get("timestamp", "")
+                        if ts_str:
+                            try:
+                                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                                if dt < cutoff:
+                                    continue
+                            except Exception:
+                                pass
                         candles.append({
                             "open": float(row["open"]),
                             "high": float(row["high"]),
@@ -203,43 +266,77 @@ def update_sr_cci_stats_if_needed():
             except Exception:
                 continue
 
-            if len(candles) < 100:
+            if len(candles) < 50:
                 continue
 
-            history_min = CFG.get("history_window_minutes", 1440)
             if len(candles) > history_min:
                 candles = candles[-history_min:]
 
-            wins, losses = backtest_sr_cci(candles, CFG)
+            # Запуск бэктеста под выбранную стратегию
+            if strat == "FlipCore" and backtest_flip_core:
+                wins, losses = backtest_flip_core(candles, CFG)
+            elif strat == "SR_CCI":
+                wins, losses = backtest_sr_cci(candles, CFG)
+            elif strat == "Classic" and backtest_classic:
+                wins, losses = backtest_classic(candles, CFG)
+            else:
+                wins, losses = backtest_sr_cci(candles, CFG)
+
             total = wins + losses
             if total > 0:
-                stats[pair] = {"wins": wins, "losses": losses, "winrate": (wins / total) * 100}
+                wr = (wins / total) * 100.0
+                stats[pair] = {
+                    "wins": wins,
+                    "losses": losses,
+                    "winrate": round(wr, 2),
+                    "total": total
+                }
 
     if stats:
         try:
             with open(stats_path, "w", encoding="utf-8") as f:
                 json.dump(stats, f, indent=2, ensure_ascii=False)
-            logger.info(f"✅ pair_stats_sr_cci.json сохранён ({len(stats)} пар)")
+            logger.info(f"✅ {stats_filename} сохранён ({len(stats)} пар, окно {window_hours:.0f}ч)")
+
+            # Обновляем также pair_stats.json для совместимости
+            gen_path = os.path.join(BASE_DIR, "pair_stats.json")
+            with open(gen_path, "w", encoding="utf-8") as f:
+                json.dump(stats, f, indent=2, ensure_ascii=False)
         except Exception as e:
             logger.error(f"❌ Ошибка сохранения статистики: {e}")
 
 
-def _filter_pairs_by_stats(pairs: list, min_winrate: float = 50.0):
-    if not CFG.get("pair_stats_enabled", False):
+update_sr_cci_stats_if_needed = update_pair_stats_if_needed
+
+
+def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None):
+    if not CFG.get("pair_stats_enabled", True):
         return pairs
-    stats_file = "pair_stats_sr_cci.json" if CFG.get("strategy_mode") == "SR_CCI" else "pair_stats_classic.json"
-    good = _load_pair_stats(min_winrate, filename=stats_file)
+
+    threshold = min_winrate if min_winrate is not None else float(CFG.get("pair_stats_min_winrate", 50.0))
+    stats_file = _resolve_stats_file()
+    good = _load_pair_stats(threshold, filename=stats_file)
     if not good:
-        return pairs
+        # Попробуем загрузить общий pair_stats.json
+        good = _load_pair_stats(threshold, filename="pair_stats.json")
+        if not good:
+            return pairs
 
     filtered = [p for p in pairs if p in good]
     if len(filtered) < 2:
-        logger.warning(f"⚠ После WR-фильтра осталось {len(filtered)} пар — откат ко всем")
+        logger.warning(f"⚠ После WR-фильтра осталось {len(filtered)} пар — fallback на топ пар по Winrate")
+        all_stats = _load_pair_stats(0.0, filename=stats_file) or _load_pair_stats(0.0, filename="pair_stats.json")
+        if all_stats:
+            sorted_pairs = sorted([p for p in pairs if p in all_stats], key=lambda x: all_stats.get(x, 0.0), reverse=True)
+            if sorted_pairs:
+                fallback = sorted_pairs[:max(5, len(pairs))]
+                logger.info(f"🔄 Fallback (топ Winrate): {fallback}")
+                return fallback
         return pairs
 
     dropped = [p for p in pairs if p not in good]
     if dropped:
-        logger.info(f"🚫 Отсеяно {len(dropped)} пар: {dropped[:6]}{'...' if len(dropped)>6 else ''}")
+        logger.info(f"📊 [WR-ФИЛЬТР ({threshold:.1f}%)] Отобрано {len(filtered)} пар. Отсеяно {len(dropped)}: {dropped[:5]}{'...' if len(dropped) > 5 else ''}")
     return filtered
 
 

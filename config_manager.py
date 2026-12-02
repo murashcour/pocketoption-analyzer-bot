@@ -41,7 +41,8 @@ CFG = {}
 DEFAULT_CONFIG = {
     "expiration": 60,
     "strategy_mode": "FlipCore",
-    "history_window_minutes": 1440,        # 24ч для бэктеста / 24h backtest window
+    "history_window_hours": 48,            # 48ч для бэктеста по истории / 48h history window
+    "history_window_minutes": 2880,        # 48ч в минутах / 48h in minutes
     "recalc_interval_sec": 18000,          # 5ч — интервал пересчёта / 5h recalc interval
     "recalc_pause_sec": 1800,              # 30м — пауза во время пересчёта / 30m recalc pause
     "sr_cci_no_signal_pause_sec": 30,
@@ -125,8 +126,8 @@ DEFAULT_CONFIG = {
     "max_trades_enabled": False,
     "max_trades_count": 100,
     "pair_stats_enabled": True,
-    "pair_stats_min_winrate": 55.0,
-    "pair_stats_file": "pair_stats_sr_cci.json",
+    "pair_stats_min_winrate": 50.0,
+    "pair_stats_file": "pair_stats_flip_core.json",
     "adx_filter_enabled": False,
     "adx_min": 20.0,
     "squeeze_filter_enabled": False,

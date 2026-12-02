@@ -1,116 +1,153 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""
+update_stats.py: Автономный расчет статистики пар по историческим свечам (48ч) для cron.
+Поддерживает стратегии FlipCore, SR_CCI и Classic.
+"""
 import csv
 import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-HISTORY_DIR = Path("history")
-HISTORY_REAL_DIR = Path("history_real")
-STATS_FILE = Path("pair_stats.json")
+BASE_DIR = Path(__file__).parent.resolve()
+HISTORY_DIR = BASE_DIR / "history"
+HISTORY_REAL_DIR = BASE_DIR / "history_real"
+CONFIG_FILE = BASE_DIR / "config.json"
 
-def analyze_csv(filepath: Path):
-    wins = 0
-    losses = 0
+try:
+    from strategy_flip_core import backtest_flip_core
+except ImportError:
+    backtest_flip_core = None
+
+try:
+    from strategy_sr_cci import backtest_sr_cci
+except ImportError:
+    backtest_sr_cci = None
+
+try:
+    from strategy_classic import backtest_classic
+except ImportError:
+    backtest_classic = None
+
+
+def load_bot_config() -> dict:
+    cfg = {}
+    if CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception as e:
+            print(f"⚠ Ошибка чтения config.json: {e}")
+    return cfg
+
+
+def analyze_csv_candles(filepath: Path, cfg: dict, window_hours: float = 48.0) -> tuple:
+    strat = cfg.get("strategy_mode", "FlipCore")
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+    max_candles = int(window_hours * 60)
+
+    candles = []
     try:
-        with open(filepath, 'r', encoding='utf-8') as f:
+        with open(filepath, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            rows = list(reader)
-            if len(rows) < 10:
-                return 0, 0
-            
-            # NEW_FEATURES: фильтрация по history_window_hours
-            import json
-            import os
-            from datetime import datetime, timedelta
-            
-            cfg_path = Path("config.json")
-            window_hours = 24
-            if cfg_path.exists():
+            for row in reader:
+                ts_str = row.get("timestamp", "")
+                if ts_str:
+                    try:
+                        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        if dt < cutoff:
+                            continue
+                    except Exception:
+                        pass
                 try:
-                    with open(cfg_path, 'r', encoding='utf-8') as cf:
-                        cfg = json.load(cf)
-                    window_hours = cfg.get("history_window_hours", 24)
-                except Exception:
-                    pass
-            
-            cutoff = datetime.utcnow() - timedelta(hours=window_hours)
-            
-            filtered_rows = []
-            for row in rows:
-                try:
-                    ts = row.get('timestamp', '')
-                    if ts:
-                        # Пытаемся распарсить timestamp
-                        dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
-                        if dt.replace(tzinfo=None) >= cutoff:
-                            filtered_rows.append(row)
-                    else:
-                        filtered_rows.append(row)  # если нет timestamp — берём
-                except Exception:
-                    filtered_rows.append(row)  # если не парсится — берём
-            
-            rows = filtered_rows
-            if len(rows) < 10:
-                return 0, 0
-            
-            for i in range(len(rows) - 1):
-                try:
-                    curr_close = float(rows[i]['close'])
-                    next_close = float(rows[i+1]['close'])
+                    candles.append({
+                        "open": float(row["open"]),
+                        "high": float(row["high"]),
+                        "low": float(row["low"]),
+                        "close": float(row["close"])
+                    })
                 except (ValueError, KeyError):
                     continue
-                if next_close > curr_close:
-                    wins += 1
-                elif next_close < curr_close:
-                    losses += 1
     except Exception as e:
         print(f"ERR {filepath.name}: {e}")
+        return 0, 0
+
+    if len(candles) < 30:
+        return 0, 0
+
+    if len(candles) > max_candles:
+        candles = candles[-max_candles:]
+
+    # Запуск бэктеста по стратегии
+    if strat == "FlipCore" and backtest_flip_core:
+        return backtest_flip_core(candles, cfg)
+    elif strat == "SR_CCI" and backtest_sr_cci:
+        return backtest_sr_cci(candles, cfg)
+    elif strat == "Classic" and backtest_classic:
+        return backtest_classic(candles, cfg)
+
+    # Резервный расчет по тренду свечей
+    wins = losses = 0
+    for i in range(len(candles) - 1):
+        c, n = candles[i]["close"], candles[i + 1]["close"]
+        if n > c:
+            wins += 1
+        elif n < c:
+            losses += 1
     return wins, losses
 
+
 def main():
+    cfg = load_bot_config()
+    strat = cfg.get("strategy_mode", "FlipCore")
+    window_hours = float(cfg.get("history_window_hours", 48.0))
+    print(f"📊 update_stats: стратегия={strat}, окно={window_hours:.0f}ч")
+
     stats = {}
-    
-    # OTC-пары (history/)
-    if HISTORY_DIR.exists():
-        for csv_file in HISTORY_DIR.glob("*.csv"):
+    total_scanned = 0
+
+    for hdir, kind in [(HISTORY_DIR, "OTC"), (HISTORY_REAL_DIR, "REAL")]:
+        if not hdir.exists():
+            continue
+        for csv_file in sorted(hdir.glob("*.csv")):
             pair = csv_file.stem
-            wins, losses = analyze_csv(csv_file)
+            wins, losses = analyze_csv_candles(csv_file, cfg, window_hours=window_hours)
             total = wins + losses
             if total == 0:
                 continue
-            winrate = (wins / total) * 100
+            winrate = (wins / total) * 100.0
             stats[pair] = {
                 "winrate": round(winrate, 2),
                 "wins": wins,
                 "losses": losses,
                 "total": total,
             }
-            print(f"{pair} (OTC): {winrate:.1f}% ({wins}/{total})")
-    
-    # REAL_PAIRS: Real-пары (history_real/)
-    if HISTORY_REAL_DIR.exists():
-        for csv_file in HISTORY_REAL_DIR.glob("*.csv"):
-            pair = csv_file.stem
-            wins, losses = analyze_csv(csv_file)
-            total = wins + losses
-            if total == 0:
-                continue
-            winrate = (wins / total) * 100
-            stats[pair] = {
-                "winrate": round(winrate, 2),
-                "wins": wins,
-                "losses": losses,
-                "total": total,
-            }
-            print(f"{pair} (REAL): {winrate:.1f}% ({wins}/{total})")
+            total_scanned += 1
+            print(f"  {pair} ({kind}): {winrate:.1f}% ({wins}/{total})")
 
     if not stats:
-        print("ERR: Нет данных")
+        print("⚠ update_stats: Нет данных в history/ и history_real/")
         return
 
-    with open(STATS_FILE, 'w', encoding='utf-8') as f:
+    # Сохраняем в pair_stats.json
+    stats_file = BASE_DIR / "pair_stats.json"
+    with open(stats_file, "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2, ensure_ascii=False)
-    print(f"OK: Сохранено {len(stats)} пар в {STATS_FILE}")
+
+    # Сохраняем также в файл текущей стратегии
+    strat_file_map = {
+        "FlipCore": BASE_DIR / "pair_stats_flip_core.json",
+        "SR_CCI": BASE_DIR / "pair_stats_sr_cci.json",
+        "Classic": BASE_DIR / "pair_stats_classic.json"
+    }
+    strat_file = strat_file_map.get(strat, BASE_DIR / "pair_stats_flip_core.json")
+    with open(strat_file, "w", encoding="utf-8") as f:
+        json.dump(stats, f, indent=2, ensure_ascii=False)
+
+    print(f"✅ Успешно сохранено {len(stats)} пар в {stats_file.name} и {strat_file.name}")
+
 
 if __name__ == "__main__":
     main()

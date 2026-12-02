@@ -179,3 +179,39 @@ def get_adaptive_expiration(candles: List, price: float) -> int:
         else:
             exp = 120
     return max(exp_min, min(exp, exp_max))
+
+
+# =====================================================================
+# [DeepSeek / Исходный код: Бэктест Classic-стратегии по свечам]
+# RU: Симуляция сделок по логике Classic для сбора pair_stats.
+# EN: Classic strategy backtest simulation over candles for pair_stats.
+# =====================================================================
+def backtest_classic(candles: list, cfg: dict = None) -> Tuple[int, int]:
+    """RU: Бэктест Classic на свечах (wins, losses). / EN: Classic backtest returning (wins, losses)."""
+    if len(candles) < 51:
+        return 0, 0
+    from candles import get_close
+    wins = losses = 0
+    window_size = 100
+    for i in range(50, len(candles) - 1):
+        start = max(0, i - window_size + 1)
+        window = candles[start:i + 1]
+        if len(window) < 50:
+            continue
+        sig = analyze_1m(window)
+        if sig is None:
+            continue
+        price = get_close(window[-1])
+        ok_vol, _ = check_volatility(window, price)
+        if not ok_vol:
+            continue
+        sup, res = find_support_resistance(window)
+        ok_sr, _ = check_sr_proximity(price, sup, res, sig)
+        if not ok_sr:
+            continue
+        next_close = get_close(candles[i + 1])
+        if (sig == "CALL" and next_close > price) or (sig == "PUT" and next_close < price):
+            wins += 1
+        else:
+            losses += 1
+    return wins, losses

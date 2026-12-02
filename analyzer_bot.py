@@ -89,9 +89,11 @@ from pairs_manager import (
     _filter_pairs_by_stats,
     _load_pair_stats,
     check_payout,
+    get_pair_winrate,
     get_payout_range,
     load_currency_pairs,
     parse_payout,
+    update_pair_stats_if_needed,
     update_sr_cci_stats_if_needed,
 )
 from market_data import (
@@ -445,8 +447,8 @@ class Trader:
                 f"пауза {CFG['drawdown_pause_sec']//60} мин, макс {CFG['drawdown_max_count']} просадок"
             )
 
-        if CFG.get("strategy_mode") == "SR_CCI":
-            update_sr_cci_stats_if_needed()
+        if CFG.get("pair_stats_enabled", True):
+            update_pair_stats_if_needed()
 
         pairs = await load_currency_pairs(client)
         if not pairs:
@@ -624,7 +626,11 @@ class Trader:
                     last_payout_check = time.time()
 
                 pair = self.state.current_pair()
-                logger.info(f"\n🎯 Проверяю {pair}...")
+                pwr = get_pair_winrate(pair) if CFG.get("pair_stats_enabled", True) else None
+                if pwr is not None:
+                    logger.info(f"\n🎯 Проверяю {pair} (WR 48ч: {pwr:.1f}%)...")
+                else:
+                    logger.info(f"\n🎯 Проверяю {pair}...")
 
                 if self.state.current_payout is None:
                     live_payout = await check_payout(client, pair)
@@ -740,16 +746,16 @@ class Trader:
                     logger.warning(f"⏸ PATCH_057: пауза {pause_sec//60} мин для пересчёта статистики...")
                     await self.stopper.sleep(pause_sec)
 
-                    if CFG.get("strategy_mode") == "SR_CCI":
+                    if CFG.get("pair_stats_enabled", True):
                         recent_path = os.path.join(BASE_DIR, "pair_stats_recent.json")
                         if os.path.exists(recent_path):
                             os.remove(recent_path)
-                        update_sr_cci_stats_if_needed()
+                        update_pair_stats_if_needed()
 
                         new_pairs = await load_currency_pairs(client)
                         if new_pairs:
                             self.state.update_pairs(new_pairs)
-                            logger.info(f"🔄 PATCH_057: список пар обновлён ({len(new_pairs)} пар)")
+                            logger.info(f"🔄 [RECALC] Список пар обновлён по WR бэктеста ({len(new_pairs)} пар)")
 
                     self._last_recalc = time.time()
                     logger.info("▶ PATCH_057: пауза окончена, продолжаем торговлю")
