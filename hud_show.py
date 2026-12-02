@@ -177,17 +177,24 @@ def main():
                 items.append(f"{k}:{val}")
         lines.append(_line(f"По попыткам: {', '.join(items)}"))
 
-    # [Arena.ai Agent / Патч: Отображение адаптивной лестницы]
+    # [Arena.ai Agent / Патч: Отображение статуса активной серии и шага]
+    cur_series = data.get("current_series", data.get("total_series", 0) + 1)
     ad_step = data.get("adaptive_step", 1)
-    ad_pnl = data.get("adaptive_series_pnl", 0.0)
+    max_steps = data.get("adaptive_max_steps", 13)
     ad_bet = data.get("adaptive_bet", 1.0)
-    if ad_step > 1 or ad_pnl != 0.0:
-        lines.append(_line(f"Адаптив:     Шаг {ad_step} (${ad_bet:.2f}) | PnL: {ad_pnl:+.2f}"))
+    ad_pnl = data.get("adaptive_series_pnl", 0.0)
 
-    lines.append(_line(f"Серий:       {data.get('total_series', 0)}"))
+    lines.append(_line(f"Серия / Шаг: {BOLD}{YELLOW}Серия #{cur_series} | Шаг {ad_step}/{max_steps}{RESET} (${ad_bet:.2f})"))
+    if ad_pnl != 0.0:
+        pnl_col = GREEN if ad_pnl > 0 else RED
+        lines.append(_line(f"PnL серии:   {pnl_col}{ad_pnl:+.2f}${RESET} (цель > 0)"))
+
+    lines.append(_line(f"Серий (закр):{data.get('total_series', 0)} (✅ {data.get('total_wins', 0)} / ❌ {data.get('total_losses', 0)})"))
     max_tr = data.get("max_trades")
     if max_tr:
         lines.append(_line(f"Сделок:      {data.get('total_trades', 0)} / {max_tr}"))
+    else:
+        lines.append(_line(f"Сделок:      {data.get('total_trades', 0)}"))
     lines.append(_line(f"Пропусков:   {data.get('total_skips', 0)}"))
     lines.append(_line(f"Смен пар:    {data.get('total_pair_changes', 0)}"))
 

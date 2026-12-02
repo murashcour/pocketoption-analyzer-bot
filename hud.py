@@ -189,14 +189,20 @@ def render_hud(
                 items.append(f"{k}:{val}")
         lines.append(_line(f"По попыткам: {', '.join(items)}"))
 
-    # [Arena.ai Agent / Патч: Статус адаптивной лестницы в карточке]
+    # [Arena.ai Agent / Патч: Статус активной серии и адаптивной лестницы]
+    cur_series = state.total_series + 1
     ad_step = getattr(state, "adaptive_step", 1)
-    ad_pnl = getattr(state, "adaptive_series_pnl", 0.0)
+    max_steps = 13
     ad_bet = getattr(state, "adaptive_bet", 1.0)
-    if ad_step > 1 or ad_pnl != 0.0:
-        lines.append(_line(f"Адаптив:     Шаг {ad_step} (${ad_bet:.2f}) | PnL: {ad_pnl:+.2f}"))
+    ad_pnl = getattr(state, "adaptive_series_pnl", 0.0)
 
-    lines.append(_line(f"Серий:       {state.total_series}"))
+    lines.append(_line(f"Серия / Шаг: {BOLD}{YELLOW}Серия #{cur_series} | Шаг {ad_step}/{max_steps}{RESET} (${ad_bet:.2f})"))
+    if ad_pnl != 0.0:
+        pnl_col = GREEN if ad_pnl > 0 else RED
+        lines.append(_line(f"PnL серии:   {pnl_col}{ad_pnl:+.2f}${RESET} (цель > 0)"))
+
+    lines.append(_line(f"Серий (закр):{state.total_series} (✅ {state.total_wins} / ❌ {state.total_losses})"))
+    lines.append(_line(f"Сделок:      {state.total_trades}"))
     lines.append(_line(f"Пропусков:   {state.total_skips}"))
     lines.append(_line(f"Смен пар:    {state.total_pair_changes}"))
 
@@ -273,7 +279,9 @@ def save_hud_to_json(
         "wins_by_attempt": getattr(state, "wins_by_attempt", {}),
         "max_trades": getattr(state, "max_trades", None),
         # [Arena.ai Agent / Метрики адаптивной лестницы]
+        "current_series": state.total_series + 1,
         "adaptive_step": getattr(state, "adaptive_step", 1),
+        "adaptive_max_steps": 13,
         "adaptive_bet": getattr(state, "adaptive_bet", 1.0),
         "adaptive_series_pnl": getattr(state, "adaptive_series_pnl", 0.0),
         "adaptive_series_trades": getattr(state, "adaptive_series_trades", 0),
