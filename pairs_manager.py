@@ -334,7 +334,7 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool
     # Окно истории: history_window_hours (по умолчанию 48ч)
     from datetime import datetime, timedelta, timezone
     window_hours = float(CFG.get("history_window_hours", 48))
-    history_min = int(CFG.get("history_window_minutes", int(window_hours * 60)))
+    history_min = int(window_hours * 60)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
 
     for directory in [history_dir, history_real_dir]:

@@ -1,56 +1,59 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_classic_stats.py: Пакетный бэктест Classic-стратегии по историческим CSV-файлам.
-Batch backtesting utility computing pair winrates for Classic strategy over CSV files.
-
-[Arena.ai Agent / Рефакторинг]:
-  - RU: Поддержка импорта из модульного analyzer_bot; двуязычные комментарии к блокам.
-  - EN: Supported imports from decoupled analyzer_bot module; bilingual block comments.
-[DeepSeek / Исходный код: PATCH_076b]:
-  - RU: Парсинг котировок из директорий history/history_real, расчет WR за скользящее окно 24ч (1440 свечей).
-  - EN: CSV candle parser across history directories, rolling 24h (1440 candles) winrate calculation.
+build_classic_stats.py: Пакетный бэктест стратегий по историческим CSV-файлам (48ч).
+Поддерживает вызов из cron и автоматически рассчитывает статистику для активной стратегии
+(FlipCore, SR_CCI или Classic), сохраняя результат в соответствующие базы pair_stats.
 """
 import csv
 import json
 import logging
+import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# =====================================================================
-# [DeepSeek / Исходный код: Пути и подавление логов]
-# RU: Настройка путей к файлам истории и конфигу, отключение спам-логов.
-# EN: File path definitions and logger suppression for high-speed batch backtest.
-# =====================================================================
-BASE_DIR = Path(__file__).parent
+BASE_DIR = Path(__file__).parent.resolve()
 CONFIG_FILE = BASE_DIR / "config.json"
-STATS_FILE = BASE_DIR / "pair_stats_classic.json"
 HISTORY_DIRS = [BASE_DIR / "history", BASE_DIR / "history_real"]
 
-import analyzer_bot
-from analyzer_bot import (
-    analyze_1m, check_volatility,
-    find_support_resistance, check_sr_proximity,
-    get_close, load_config,
-)
+from candles import get_close
+from config_manager import load_config
 
-analyzer_bot.logger.disabled = True
+try:
+    from strategy_flip_core import backtest_flip_core
+except ImportError:
+    backtest_flip_core = None
+
+try:
+    from strategy_sr_cci import backtest_sr_cci
+except ImportError:
+    backtest_sr_cci = None
+
+try:
+    from strategy_classic import backtest_classic
+except ImportError:
+    backtest_classic = None
+
 logging.getLogger().disabled = True
 
 
-# =====================================================================
-# [DeepSeek / Исходный код: Чтение свечей из CSV]
-# RU: Загрузка OHLC свечей из CSV-файла.
-# EN: Load OHLC candle data from specified CSV file.
-# =====================================================================
-def load_candles(csv_path: Path) -> list:
-    """RU: Загрузка свечей из CSV. / EN: Parse candles from CSV file."""
+def load_candles(csv_path: Path, cutoff: datetime, max_candles: int) -> list:
+    """RU: Загрузка свечей из CSV с фильтрацией по 48ч окну."""
     candles = []
     try:
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
+                ts_str = row.get("timestamp", "")
+                if ts_str:
+                    try:
+                        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        if dt < cutoff:
+                            continue
+                    except Exception:
+                        pass
                 try:
                     candles.append({
                         "open": float(row["open"]),
@@ -62,64 +65,24 @@ def load_candles(csv_path: Path) -> list:
                     continue
     except Exception as e:
         print(f"WARN {csv_path.name}: {e}")
+    if len(candles) > max_candles:
+        candles = candles[-max_candles:]
     return candles
 
 
-# =====================================================================
-# [DeepSeek / Исходный код: Бэктест стратегии Classic]
-# RU: Симуляция сделок по логике Classic со скользящим окном.
-# EN: Simulate Classic trading signals and outcomes across rolling candle windows.
-# =====================================================================
-def backtest_classic(candles: list, window_size: int = 100):
-    """RU: Бэктест Classic на свечах. / EN: Backtest Classic logic returning (wins, losses, skipped)."""
-    if len(candles) < 51:
-        return 0, 0, 0
-    wins = losses = skipped = 0
-    for i in range(50, len(candles) - 1):
-        start = max(0, i - window_size + 1)
-        window = candles[start:i + 1]
-        if len(window) < 50:
-            continue
-        sig = analyze_1m(window)
-        if sig is None:
-            skipped += 1
-            continue
-        price = get_close(window[-1])
-        ok_vol, _ = check_volatility(window, price)
-        if not ok_vol:
-            skipped += 1
-            continue
-        sup, res = find_support_resistance(window)
-        ok_sr, _ = check_sr_proximity(price, sup, res, sig)
-        if not ok_sr:
-            skipped += 1
-            continue
-        next_close = get_close(candles[i + 1])
-        if (sig == "CALL" and next_close > price) or (sig == "PUT" and next_close < price):
-            wins += 1
-        else:
-            losses += 1
-    return wins, losses, skipped
-
-
-# =====================================================================
-# [DeepSeek / Исходный код: Главная точка входа build_classic_stats]
-# RU: Перебор всех CSV-файлов, сбор статистики пар и запись pair_stats_classic.json.
-# EN: Iterate over historical CSV files, aggregate statistics, and output JSON cache.
-# =====================================================================
 def main():
-    print("build_classic_stats.py - start (PATCH_076b)")
-    if not CONFIG_FILE.exists():
-        print(f"ERR config.json not found: {CONFIG_FILE}")
-        sys.exit(1)
+    print("=" * 60)
+    print("  build_classic_stats.py / backtest runner (48h window)")
+    print("=" * 60)
 
-    cfg = load_config()
-    analyzer_bot.CFG = cfg
-    window_min = int(cfg.get("history_window_minutes", 1440))
-    print(f"   CFG: strategy={cfg.get('strategy_mode')}, "
-          f"min_conf={cfg.get('min_confirmations')}, "
-          f"rsi=[{cfg.get('rsi_oversold')},{cfg.get('rsi_overbought')}]")
-    print(f"   window: {window_min} candles (~{window_min // 60}h)")
+    cfg = load_bot_config() if "load_bot_config" in globals() else load_config()
+    strat = cfg.get("strategy_mode", "FlipCore")
+    window_hours = float(cfg.get("history_window_hours", 48.0))
+    window_min = int(window_hours * 60)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+
+    print(f"   Стратегия: {strat}")
+    print(f"   Окно истории: {window_hours:.0f} часов ({window_min} 1m свечей)")
 
     stats = {}
     total_signals = 0
@@ -128,48 +91,72 @@ def main():
 
     for hdir in HISTORY_DIRS:
         if not hdir.exists():
-            print(f"WARN {hdir} not found - skip")
             continue
         csv_files = sorted(hdir.glob("*.csv"))
-        print(f"\nDIR {hdir.name}: {len(csv_files)} files")
+        print(f"\n📁 Директория {hdir.name}: {len(csv_files)} файлов")
         for csv_path in csv_files:
             pair = csv_path.stem
             t_pair = time.time()
-            candles = load_candles(csv_path)
-            if len(candles) > window_min:
-                candles = candles[-window_min:]
-            if len(candles) < 100:
-                print(f"   {pair}: skip (too few candles: {len(candles)})")
+            candles = load_candles(csv_path, cutoff=cutoff, max_candles=window_min)
+            if len(candles) < 30:
                 continue
-            wins, losses, skipped = backtest_classic(candles)
+
+            # Бэктест под выбранную стратегию
+            if strat == "FlipCore" and backtest_flip_core:
+                wins, losses = backtest_flip_core(candles, cfg)
+            elif strat == "SR_CCI" and backtest_sr_cci:
+                wins, losses = backtest_sr_cci(candles, cfg)
+            elif strat == "Classic" and backtest_classic:
+                wins, losses = backtest_classic(candles, cfg)
+            else:
+                wins, losses = backtest_sr_cci(candles, cfg)
+
             total = wins + losses
             done += 1
             dt = time.time() - t_pair
-            if total < 10:
-                print(f"   {pair}: skip (signals={total}) [{dt:.1f}s]")
+            if total == 0:
                 continue
-            wr = (wins / total) * 100
+
+            wr = (wins / total) * 100.0
             stats[pair] = {
                 "winrate": round(wr, 2),
                 "wins": wins,
                 "losses": losses,
                 "total": total,
-                "skipped": skipped,
             }
             total_signals += total
-            print(f"   {pair}: {wr:.1f}% ({wins}/{total}) skip={skipped} [{dt:.1f}s]")
+            print(f"   {pair:14}: WR={wr:5.1f}% ({wins:2d}/{total:2d}) [{dt:.2f}s]")
 
     elapsed = time.time() - t_start
     if not stats:
-        print("ERR no data")
-        sys.exit(1)
+        print("⚠ Нет данных для сохранения статистики")
+        return
 
-    with open(STATS_FILE, "w", encoding="utf-8") as f:
+    # Сохраняем в pair_stats_classic.json (совместимость с cron)
+    stats_file_classic = BASE_DIR / "pair_stats_classic.json"
+    with open(stats_file_classic, "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2, ensure_ascii=False)
 
-    print(f"\nOK saved {len(stats)} pairs to {STATS_FILE.name}")
-    print(f"   total signals: {total_signals}")
-    print(f"   elapsed: {elapsed:.1f}s ({done} pairs processed)")
+    # Сохраняем также в файл активной стратегии
+    strat_file_map = {
+        "FlipCore": BASE_DIR / "pair_stats_flip_core.json",
+        "SR_CCI": BASE_DIR / "pair_stats_sr_cci.json",
+        "Classic": BASE_DIR / "pair_stats_classic.json"
+    }
+    strat_file = strat_file_map.get(strat, BASE_DIR / "pair_stats_flip_core.json")
+    with open(strat_file, "w", encoding="utf-8") as f:
+        json.dump(stats, f, indent=2, ensure_ascii=False)
+
+    # И в общий pair_stats.json
+    gen_file = BASE_DIR / "pair_stats.json"
+    with open(gen_file, "w", encoding="utf-8") as f:
+        json.dump(stats, f, indent=2, ensure_ascii=False)
+
+    print(f"\n✅ Успешно сохранено {len(stats)} пар в:")
+    print(f"   - {strat_file.name} (активная стратегия {strat})")
+    print(f"   - {stats_file_classic.name}")
+    print(f"   - {gen_file.name}")
+    print(f"   Всего сигналов: {total_signals} | Время: {elapsed:.1f}с")
 
 
 if __name__ == "__main__":
