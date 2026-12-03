@@ -504,6 +504,15 @@ class Trader:
             f"действие: {CFG.get('drawdown_action', 'stop')}"
         )
 
+        # Синхронизация режима WR-фильтра (для авто-режима FlipCore/SR_CCI/Classic фильтр включен)
+        if not self.manual_mode and not CFG.get("pair_stats_enabled", True):
+            logger.info("⚡ [АВТО-РЕЖИМ] Активация 48ч WR-фильтра (pair_stats_enabled: False -> True)")
+            CFG["pair_stats_enabled"] = True
+            save_config(CFG)
+        elif self.manual_mode and CFG.get("pair_stats_enabled", False):
+            logger.info("🎮 [РУЧНОЙ РЕЖИМ] Отключение WR-фильтра пар для ручного мониторинга")
+            CFG["pair_stats_enabled"] = False
+
         # [Arena.ai Agent / Патч: Быстрый бэктест по 48ч истории свечей при старте]
         if CFG.get("pair_stats_enabled", True):
             stats_file = _resolve_stats_file()
@@ -523,6 +532,8 @@ class Trader:
                     logger.info(f"✅ [СТАРТ] Бэктест по 48ч истории готов за {time.time()-t0:.1f}с")
             else:
                 logger.info(f"📊 [СТАРТ] Файл статистики {stats_file} свежий (< 5ч), повторный пересчёт пропущен")
+        else:
+            logger.info("ℹ️ [СТАРТ] Фильтр pair_stats_enabled выключен в конфигурации")
 
         pairs = await load_currency_pairs(client)
         if not pairs:

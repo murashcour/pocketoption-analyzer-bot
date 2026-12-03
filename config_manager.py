@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import sys
+import time
 import unicodedata
 from typing import Optional
 
@@ -177,17 +178,26 @@ DEFAULT_CONFIG = {
 # EN: Logging configuration (file handler + console stream handler).
 # =====================================================================
 def setup_logging():
+    def _tz_converter(*args):
+        offset_hours = float(CFG.get("log_timezone_offset_hours", 3))
+        offset_sec = int(offset_hours * 3600)
+        ts = args[-1] if args else time.time()
+        return time.gmtime(ts + offset_sec)
+
+    logging.Formatter.converter = _tz_converter
+
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
 
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
     fh.setLevel(logging.INFO)
-    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    fh.setFormatter(fmt)
     logger.addHandler(fh)
 
     ch = logging.StreamHandler()
     ch.setLevel(logging.INFO)
-    ch.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    ch.setFormatter(fmt)
     logger.addHandler(ch)
 
 
