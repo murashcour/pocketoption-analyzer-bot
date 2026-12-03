@@ -164,7 +164,21 @@ def render_hud(
     lines.append(_line(f"Баланс:      {BOLD}${balance:.2f}{RESET}"))
     if start_bal > 0:
         pnl_str = f"+${pnl:.2f}" if pnl > 0 else f"-${abs(pnl):.2f}" if pnl < 0 else "$0.00"
-        lines.append(_line(f"PnL (старт): {pnl_color}{pnl_str}{RESET}"))
+        tp_target = None
+        try:
+            from execution_engine import calc_take_profit_target
+            from config_manager import CFG
+            tp_target, _ = calc_take_profit_target(start_bal, CFG)
+        except Exception:
+            pass
+
+        if tp_target and tp_target > 0:
+            if pnl >= tp_target:
+                lines.append(_line(f"PnL (старт): {GREEN}{pnl_str} (ЦЕЛЬ ВЫПОЛНЕНА!){RESET}"))
+            else:
+                lines.append(_line(f"PnL (старт): {pnl_color}{pnl_str}{RESET} / цель +${tp_target:.2f}"))
+        else:
+            lines.append(_line(f"PnL (старт): {pnl_color}{pnl_str}{RESET}"))
     lines.append(_line(f"Ref:         ${ref_balance:.2f}"))
     if ref_balance > 0:
         cushion = max(0.0, balance - drawdown_threshold)
@@ -260,6 +274,16 @@ def save_hud_to_json(
     start_bal = getattr(state, "start_balance", 0.0)
     pnl = balance - start_bal if start_bal > 0 else 0.0
 
+    tp_target = None
+    tp_desc = "выкл"
+    if start_bal > 0:
+        try:
+            from execution_engine import calc_take_profit_target
+            from config_manager import CFG
+            tp_target, tp_desc = calc_take_profit_target(start_bal, CFG)
+        except Exception:
+            pass
+
     start_ts = getattr(state, "start_timestamp", 0) or 0
     tz_offset_h = getattr(state, "tz_offset_hours", 3)
     if start_ts > 0:
@@ -288,6 +312,8 @@ def save_hud_to_json(
     data = {
         "timestamp": time.time(),
         "pnl": round(pnl, 2),
+        "take_profit_target": round(tp_target, 2) if tp_target is not None else None,
+        "take_profit_desc": tp_desc,
         "start_time_str": start_time_str,
         "start_tz_str": start_tz_str,
         "uptime_str": uptime_str,

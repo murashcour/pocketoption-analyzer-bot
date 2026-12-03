@@ -138,6 +138,7 @@ def main():
 
     pnl = data.get("pnl", 0)
     start_bal = data.get("start_balance", 0)
+    tp_target = data.get("take_profit_target")
     if start_bal > 0:
         if pnl > 0:
             pnl_color = "\033[94m"
@@ -148,7 +149,13 @@ def main():
         else:
             pnl_color = GRAY
             pnl_str = "$0.00"
-        lines.append(_line(f"PnL (старт): {pnl_color}{pnl_str}{RESET}"))
+        if tp_target and tp_target > 0:
+            if pnl >= tp_target:
+                lines.append(_line(f"PnL (старт): {GREEN}{pnl_str} (ЦЕЛЬ ВЫПОЛНЕНА!){RESET}"))
+            else:
+                lines.append(_line(f"PnL (старт): {pnl_color}{pnl_str}{RESET} / цель +${tp_target:.2f}"))
+        else:
+            lines.append(_line(f"PnL (старт): {pnl_color}{pnl_str}{RESET}"))
 
     ref = data.get("ref_balance", 0)
     lines.append(_line(f"Ref:         ${ref:.2f}"))

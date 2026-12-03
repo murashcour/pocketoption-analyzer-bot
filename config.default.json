@@ -113,6 +113,8 @@
   "bad_hours_max_winrate": 30.0,
   "check_interval_step4_sec": 45,
   "log_timezone_offset_hours": 3,
+  "take_profit_usd": 0.0,
+  "take_profit_percent": 0.0,
   "pause_after_losses_sec": 1800,
   "use_fixed_for_long_martingale": true,
   "sr_cci_trend_filter_enabled": true,

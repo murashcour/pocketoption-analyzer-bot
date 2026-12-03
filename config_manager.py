@@ -137,6 +137,8 @@ DEFAULT_CONFIG = {
     "squeeze_filter_enabled": False,
     "vwap_filter_enabled": False,
     "log_timezone_offset_hours": 3,
+    "take_profit_usd": 0.0,
+    "take_profit_percent": 0.0,
     "work_hours_enabled": False,
     "work_hours": [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
     "pause_check_interval_sec": 60,
@@ -354,6 +356,8 @@ MENU_CATEGORIES = {
     "3": {
         "title": "🛡️ [3] РИСК-МЕНЕДЖМЕНТ И ЛИМИТЫ (Safety & Stop-Loss)",
         "fields": [
+            ("take_profit_usd", "Тейк-профит в $ за сессию (0 = выкл/бесконечность)"),
+            ("take_profit_percent", "Тейк-профит в % от старт. баланса (0 = выкл)"),
             ("drawdown_mode", "Режим просадки (usd = риск лестницы + 30% / percent = % от Ref)"),
             ("drawdown_buffer_percent", "Буфер к риску лестницы (%)"),
             ("drawdown_action", "Действие при просадке (stop / pause)"),

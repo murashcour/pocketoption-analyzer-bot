@@ -124,6 +124,7 @@ from execution_engine import (
     _wait_close,
     check_win_safe,
     calc_drawdown_threshold,
+    calc_take_profit_target,
     get_martingale_steps,
     run_averaging_series,
     run_martingale_series,
@@ -361,6 +362,7 @@ class Trader:
         self.empty_candles_count = 0
         self.initial_balance = 0.0
         self.reference_balance = 0.0
+        self.take_profit_target_usd = None
         self.drawdown_count = 0
         self.last_status_show = 0.0
         self.start_time = time.time()
@@ -456,6 +458,37 @@ class Trader:
             logger.debug(f"Ошибка проверки просадки: {e}")
         return False
 
+    def _check_take_profit(self, current_balance: float) -> bool:
+        """
+        RU: Проверка достижения цели по тейк-профиту за сессию.
+            Сравнивает текущий PnL с начала сессии (balance - start_balance) с целевым значением.
+            Возвращает True, если цель достигнута и торговлю необходимо немедленно остановить.
+        EN: Check if session take profit target has been achieved.
+            Compares session PnL (balance - start_balance) with target threshold.
+            Returns True if target reached and trading must immediately stop.
+        """
+        start_bal = getattr(self.state, "start_balance", self.initial_balance)
+        if start_bal <= 0 or self.take_profit_target_usd is None or self.take_profit_target_usd <= 0:
+            return False
+
+        current_pnl = current_balance - start_bal
+        if current_pnl >= self.take_profit_target_usd:
+            pnl_pct = (current_pnl / start_bal * 100.0) if start_bal > 0 else 0.0
+            logger.info("\n" + "=" * 60)
+            logger.info("🎯 [TAKE PROFIT] ЦЕЛЬ ПО ПРИБЫЛИ ДОСТИГНУТА!")
+            logger.info(f"   Стартовый баланс: ${start_bal:.2f} | Текущий баланс: ${current_balance:.2f}")
+            logger.info(f"   Итоговый PnL:     +${current_pnl:.2f} (+{pnl_pct:.1f}%)")
+            logger.info(f"   Цель сессии:      +${self.take_profit_target_usd:.2f}")
+            if self.state:
+                logger.info(f"   Серий закрыто:    {self.state.total_series} (✅ {self.state.total_wins} / ❌ {self.state.total_losses})")
+                logger.info(f"   Всего сделок:     {self.state.total_trades}")
+            logger.info("🛑 Автостоп: цель выполнена, торговля успешно завершена!")
+            logger.info("=" * 60 + "\n")
+            if self.state:
+                logger.info(self.state.summary())
+            return True
+        return False
+
     async def run(self):
         """RU: Внешний цикл повторных подключений (до 10 раз). / EN: Outer reconnection supervisor (up to 10 attempts)."""
         max_reconnect = 10
@@ -503,6 +536,15 @@ class Trader:
             f"порог баланса: ${_thresh_init:.2f} при Ref=${self.reference_balance:.2f}, "
             f"действие: {CFG.get('drawdown_action', 'stop')}"
         )
+
+        tp_target, tp_desc = calc_take_profit_target(balance, CFG)
+        self.take_profit_target_usd = tp_target
+        if tp_target is not None:
+            logger.info(
+                f"🎯 Тейк-профит сессии: +{tp_desc} (порог баланса: ${balance + tp_target:.2f})"
+            )
+        else:
+            logger.info("🎯 Тейк-профит сессии: выключен (бесконечность)")
 
         # Синхронизация режима WR-фильтра (для авто-режима FlipCore/SR_CCI/Classic фильтр включен)
         if not self.manual_mode and not CFG.get("pair_stats_enabled", True):
@@ -625,6 +667,8 @@ class Trader:
                         is_between_series = getattr(self.state, "adaptive_step", 1) == 1 and getattr(self.state, "adaptive_series_pnl", 0.0) == 0.0
                         if is_between_series:
                             if await self._check_drawdown(client, current_balance):
+                                return
+                            if self._check_take_profit(current_balance):
                                 return
                 except Exception as e:
                     logger.debug(f"Ошибка проверки баланса перед входом: {e}")
@@ -805,6 +849,11 @@ class Trader:
                     logger.info(f"💰 Баланс: ${balance:.2f}")
                 except Exception:
                     pass
+
+                # RU: Проверка достижения Take Profit (в том числе внутри серии!)
+                # EN: Check if session Take Profit reached (including mid-series!)
+                if self._check_take_profit(balance):
+                    return
 
                 await self.stopper.sleep(5)
 

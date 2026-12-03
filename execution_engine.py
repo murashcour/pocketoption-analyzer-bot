@@ -128,6 +128,38 @@ def calc_drawdown_threshold(
         return max_limit, threshold, desc
 
 
+def calc_take_profit_target(
+    start_balance: float,
+    cfg: Optional[dict] = None
+) -> Tuple[Optional[float], str]:
+    """
+    RU: Расчет целевого профита в USD и текстовое описание.
+        Параметры:
+        - take_profit_usd: фиксированная сумма профита в $ (0 = выкл/бесконечность).
+        - take_profit_percent: процент профита от стартового баланса (0 = выкл).
+    EN: Compute session take profit target in USD and descriptive string.
+    Returns: (target_profit_usd, description_str)
+    """
+    c = cfg if cfg is not None else CFG
+    tp_usd = float(c.get("take_profit_usd", 0.0) or 0.0)
+    tp_pct = float(c.get("take_profit_percent", 0.0) or 0.0)
+
+    if tp_usd > 0 and tp_pct > 0:
+        target = tp_usd
+        desc = f"${tp_usd:.2f} ({tp_pct:.1f}%)"
+        return target, desc
+    elif tp_usd > 0:
+        target = tp_usd
+        pct = (tp_usd / start_balance * 100.0) if start_balance > 0 else 0.0
+        desc = f"${tp_usd:.2f} (+{pct:.1f}%)"
+        return target, desc
+    elif tp_pct > 0:
+        target = round(start_balance * (tp_pct / 100.0), 2)
+        desc = f"${target:.2f} (+{tp_pct:.1f}%)"
+        return target, desc
+    return None, "выкл (бесконечность)"
+
+
 def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:
     """RU: Классический расчет ступеней мартингейла. / EN: Legacy classic martingale step calculation."""
     _mm = CFG.get("martingale_mode", "classic")
@@ -778,6 +810,25 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 state.adaptive_series_trades = 0
                 return True
             else:
+                # RU: Проверка достижения Take Profit внутри незавершённой серии
+                if getattr(state, "start_balance", 0.0) > 0:
+                    tp_target, _ = calc_take_profit_target(state.start_balance, CFG)
+                    if tp_target is not None:
+                        try:
+                            B_curr = float(await client.balance())
+                        except Exception:
+                            B_curr = B_start + win_profit
+                        if (B_curr - state.start_balance) >= tp_target:
+                            logger.info(
+                                f"🎯 [TAKE PROFIT] Цель достигнута внутри серии на шаге {state.adaptive_series_trades}! "
+                                f"Баланс: ${B_curr:.2f}, PnL: +${B_curr - state.start_balance:.2f} (цель +${tp_target:.2f})"
+                            )
+                            state.adaptive_step = 1
+                            state.adaptive_bet = _start_bet
+                            state.adaptive_series_pnl = 0.0
+                            state.adaptive_series_trades = 0
+                            return True
+
                 old_step = state.adaptive_step
                 state.adaptive_step = max(1, state.adaptive_step - 1)
                 state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
@@ -881,6 +932,17 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
 
         delta = B_now - B_start
         logger.info(f"🏁 Итог 1..{step_num}: ${B_start:.2f} → ${B_now:.2f} (Δ {delta:+.2f})")
+
+        # RU: Проверка Take Profit внутри классической серии
+        if state is not None and getattr(state, "start_balance", 0.0) > 0:
+            tp_target, _ = calc_take_profit_target(state.start_balance, CFG)
+            if tp_target is not None and (B_now - state.start_balance) >= tp_target:
+                logger.info(
+                    f"🎯 [TAKE PROFIT] Цель достигнута на шаге {step_num} классической серии! "
+                    f"Баланс: ${B_now:.2f}, PnL: +${B_now - state.start_balance:.2f} (цель +${tp_target:.2f})"
+                )
+                state.last_delta = delta
+                return True
 
         if delta > 0:
             if state is not None:
