@@ -374,6 +374,8 @@ class Trader:
         self.pause_after_losses_sec = CFG.get("pause_after_losses_sec", 1800)
         self.double_mode_active = False
         self.double_pnl_start = 0.0
+        self._last_limit_warn_trade = None
+        self._last_time_warn_trade = None
 
     async def _hud_updater(self, client):
         """RU: Фоновое обновление hud.json каждые 10 сек. / EN: Background HUD updater (every 10s)."""
@@ -488,6 +490,20 @@ class Trader:
                 logger.info(self.state.summary())
             return True
         return False
+
+    def _is_series_active(self) -> bool:
+        """
+        RU: Проверка, открыта ли сейчас активная незакрытая серия
+            (шаг стека > 1, либо PnL серии < 0, либо есть незавершенные сделки в серии).
+        EN: Check if an active trading series is currently open
+            (ladder step > 1, series PnL < 0, or active series trades > 0).
+        """
+        if not self.state:
+            return False
+        cur_step = getattr(self.state, "adaptive_step", 1)
+        s_pnl = getattr(self.state, "adaptive_series_pnl", 0.0)
+        s_trades = getattr(self.state, "adaptive_series_trades", 0)
+        return (cur_step > 1 or s_pnl < -0.001 or s_trades > 0)
 
     async def run(self):
         """RU: Внешний цикл повторных подключений (до 10 раз). / EN: Outer reconnection supervisor (up to 10 attempts)."""
@@ -633,18 +649,43 @@ class Trader:
             if CFG.get("max_trades_enabled", False):
                 _max_trades = int(CFG.get("max_trades_count", 100))
                 if self.state and self.state.total_trades >= _max_trades:
-                    logger.warning(f"⏹ Автостоп: достигнут лимит сделок ({self.state.total_trades}/{_max_trades})")
-                    if self.state:
-                        logger.info(self.state.summary())
-                    return
+                    if self._is_series_active():
+                        cur_step = getattr(self.state, "adaptive_step", 1)
+                        s_pnl = getattr(self.state, "adaptive_series_pnl", 0.0)
+                        if getattr(self, "_last_limit_warn_trade", None) != self.state.total_trades:
+                            self._last_limit_warn_trade = self.state.total_trades
+                            logger.warning(
+                                f"⏳ Лимит сделок достигнут, но ожидаем закрытия текущей серии... "
+                                f"({self.state.total_trades}/{_max_trades} сделок, Шаг {cur_step}, PnL серии: ${s_pnl:+.2f})"
+                            )
+                    else:
+                        logger.warning(
+                            f"⏹ Автостоп: достигнут лимит сделок ({self.state.total_trades}/{_max_trades}) | "
+                            f"Стек сброшен на Шаг 1, серия закрыта"
+                        )
+                        if self.state:
+                            logger.info(self.state.summary())
+                            print(self.state.summary())
+                        return
 
             # RU: Лимит максимального времени работы / EN: Max runtime limit
             if time.time() - self.start_time >= self.max_runtime_sec:
                 hours = self.max_runtime_sec / 3600
-                logger.warning(f"⏹ Автостоп: {hours:.0f} часов работы завершены")
-                if self.state:
-                    logger.info(self.state.summary())
-                return
+                if self._is_series_active():
+                    cur_step = getattr(self.state, "adaptive_step", 1)
+                    s_pnl = getattr(self.state, "adaptive_series_pnl", 0.0)
+                    if getattr(self, "_last_time_warn_trade", None) != self.state.total_trades:
+                        self._last_time_warn_trade = self.state.total_trades
+                        logger.warning(
+                            f"⏳ Лимит времени работы ({hours:.0f}ч) достигнут, но ожидаем закрытия текущей серии... "
+                            f"(Шаг {cur_step}, PnL серии: ${s_pnl:+.2f})"
+                        )
+                else:
+                    logger.warning(f"⏹ Автостоп: {hours:.0f} часов работы завершены")
+                    if self.state:
+                        logger.info(self.state.summary())
+                        print(self.state.summary())
+                    return
 
             try:
                 if self.stopper.requested():
@@ -664,7 +705,7 @@ class Trader:
                             logger.info(f"📈 Reference обновлён: ${_old_ref:.0f} → ${_new_ref:.0f}")
 
                         # Проверяем просадку перед открытием нового цикла (когда нет активной серии)
-                        is_between_series = getattr(self.state, "adaptive_step", 1) == 1 and getattr(self.state, "adaptive_series_pnl", 0.0) == 0.0
+                        is_between_series = not self._is_series_active()
                         if is_between_series:
                             if await self._check_drawdown(client, current_balance):
                                 return
@@ -854,6 +895,35 @@ class Trader:
                 # EN: Check if session Take Profit reached (including mid-series!)
                 if self._check_take_profit(balance):
                     return
+
+                # RU: Проверка автостопа по лимиту сделок после закрытия серии
+                # EN: Session trade limit autostop check once active series is closed
+                if CFG.get("max_trades_enabled", False):
+                    _max_trades = int(CFG.get("max_trades_count", 100))
+                    if self.state and self.state.total_trades >= _max_trades:
+                        if not self._is_series_active():
+                            logger.warning(
+                                f"⏹ Автостоп: достигнут лимит сделок ({self.state.total_trades}/{_max_trades}) | "
+                                f"Текущая серия успешно закрыта (стек сброшен на Шаг 1)"
+                            )
+                            if self.state:
+                                logger.info(self.state.summary())
+                                print(self.state.summary())
+                            return
+
+                # RU: Проверка автостопа по времени работы после закрытия серии
+                # EN: Session runtime limit autostop check once active series is closed
+                if time.time() - self.start_time >= self.max_runtime_sec:
+                    hours = self.max_runtime_sec / 3600
+                    if not self._is_series_active():
+                        logger.warning(
+                            f"⏹ Автостоп: {hours:.0f} часов работы завершены | "
+                            f"Текущая серия успешно закрыта (стек сброшен на Шаг 1)"
+                        )
+                        if self.state:
+                            logger.info(self.state.summary())
+                            print(self.state.summary())
+                        return
 
                 await self.stopper.sleep(5)
 
