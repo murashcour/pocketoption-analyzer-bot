@@ -6,7 +6,7 @@ Configuration management, SSID validation, logging setup, and hierarchical CLI s
 [Arena.ai Agent / Рефакторинг]:
   - RU: Модульное выделение конфигурации и интерактивного двухуровневого меню без прокрутки.
   - EN: Modular extraction of configuration and 2-level compact hierarchical menu without scrolling.
-[DeepSeek / Исходный код]:
+[DeepSeek / Исходный код]:q
   - RU: Базовая структура DEFAULT_CONFIG, валидатор SSID, формат config.json.
   - EN: Base DEFAULT_CONFIG structure, SSID format validator, and config.json parser.
 """
@@ -176,6 +176,10 @@ DEFAULT_CONFIG = {
     "flip_core_reentry_min_dist_atr": 0.1,
     "flip_core_reentry_gap_bars": 2,
     "no_signal_pause_sec": 2,
+    "classic_adx_filter_enabled": True,
+    "classic_adx_max": 25.0,
+    "classic_divergence_filter_enabled": True,
+    "classic_divergence_lookback": 15,
 }
 
 # =====================================================================
@@ -335,6 +339,10 @@ MENU_CATEGORIES = {
             ("sr_cci_adx_max", "SR_CCI: макс. ADX для входа на отскок (по умолч. 25.0)"),
             ("sr_cci_divergence_filter_enabled", "SR_CCI: фильтр дивергенции CCI (True/False)"),
             ("sr_cci_divergence_lookback", "SR_CCI: глубина поиска дивергенции (свечей)"),
+            ("classic_adx_filter_enabled", "Classic: фильтр тренда ADX <= 25 (True/False)"),
+            ("classic_adx_max", "Classic: макс. ADX для входа на отскок (по умолч. 25.0)"),
+            ("classic_divergence_filter_enabled", "Classic: фильтр дивергенции CCI (True/False)"),
+            ("classic_divergence_lookback", "Classic: глубина поиска дивергенции (свечей)"),
             ("sr_cci_trend_filter_enabled", "SR_CCI: тренд-фильтр 5м (True/False)"),
             ("sr_cci_trend_tf", "SR_CCI: ТФ тренда (сек, 300=5м)"),
             ("cci_oversold", "SR_CCI: перепроданность CCI (<X)"),

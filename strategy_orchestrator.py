@@ -23,6 +23,9 @@ from strategy_classic import (
     check_sr_proximity,
     check_volatility,
     find_support_resistance,
+    calc_adx,
+    calc_cci_series,
+    check_divergence,
 )
 from strategy_sr_cci import full_analysis_sr_cci
 
@@ -161,6 +164,32 @@ async def full_analysis(client, pair: str) -> Tuple[Optional[str], Optional[floa
                 logger.info(f"   [5м тренд] конфликт с 1м ({sig_1m}) — WEAK_SIGNAL (продолжаем)")
     else:
         logger.info(f"   [{pair}] 5м мало данных (тренд не проверен)")
+
+    # =================================================================
+    # [Arena.ai Agent / Защитные фильтры Classic: ADX и Дивергенция]
+    # =================================================================
+    # 1. Фильтр тренда ADX (подавление входа против сильного тренда)
+    if CFG.get("classic_adx_filter_enabled", True):
+        adx_max = float(CFG.get("classic_adx_max", 25.0))
+        adx_val = calc_adx(c1, 14)
+        if adx_val is not None and adx_val > adx_max:
+            logger.info(
+                f"   [Classic] ADX {adx_val:.1f} > {adx_max:.1f} (сильный тренд) — отмена {sig_1m} [ADX_TREND]"
+            )
+            return None, None, "ADX_TREND"
+
+    # 2. Фильтр дивергенции CCI
+    if CFG.get("classic_divergence_filter_enabled", True):
+        div_lookback = int(CFG.get("classic_divergence_lookback", 15))
+        cci_arr = calc_cci_series(c1, 14)
+        has_div, div_desc = check_divergence(c1, cci_arr, len(c1) - 1, sig_1m, lookback=div_lookback)
+        if not has_div:
+            logger.info(
+                f"   [Classic] Нет подтверждения дивергенцией ({div_desc}) — отмена {sig_1m} [NO_DIVERGENCE]"
+            )
+            return None, None, "NO_DIVERGENCE"
+        logger.info(f"   [Classic] ⚡ Подтверждена {div_desc}")
+    # =================================================================
 
     if sig_1m == "CALL":
         print(f"\033[94m   🎯 СИГНАЛ: {sig_1m} (1м + 5м + 15м + S/R + ATR OK) @ {price}\033[0m")
