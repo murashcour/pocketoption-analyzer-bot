@@ -90,10 +90,12 @@ from pairs_manager import (
     _load_pair_stats,
     _resolve_stats_file,
     check_payout,
+    find_best_signal_batch,
     get_pair_winrate,
     get_payout_range,
     load_currency_pairs,
     parse_payout,
+    scan_single_candidate,
     update_pair_stats_and_history,
     update_pair_stats_if_needed,
     update_sr_cci_stats_if_needed,
@@ -770,71 +772,88 @@ class Trader:
                         self.state.update_pairs(new_pairs)
                     last_payout_check = time.time()
 
-                pair = self.state.current_pair()
-                pwr = get_pair_winrate(pair) if CFG.get("pair_stats_enabled", True) else None
-                if pwr is not None:
-                    logger.info(f"\n🎯 Проверяю {pair} (WR 48ч: {pwr:.1f}%)...")
-                else:
-                    logger.info(f"\n🎯 Проверяю {pair}...")
-
-                if self.state.current_payout is None:
-                    live_payout = await check_payout(client, pair)
-                    if live_payout is None:
-                        logger.warning(f"⚠️ [{pair}] Payout не получен")
-                        self.state.change_pair("payout не получен")
-                        continue
-                    pmin, pmax = get_payout_range(pair)
-                    if live_payout < pmin or live_payout > pmax:
-                        logger.warning(f"⚠️ [{pair}] Payout {live_payout:.1f}% вне [{pmin}, {pmax}]%")
-                        if len(self.state.pairs) <= 2:
-                            logger.warning(f"⚠️ Мало пар ({len(self.state.pairs)}). Ждём 60 сек...")
-                            self.state.current_payout = None
-                            await self.stopper.sleep(60)
-                            continue
-                        self.state.change_pair("payout вне диапазона")
-                        continue
-                    self.state.current_payout = live_payout
-                    logger.info(f"💹 [{pair}] Payout {live_payout:.1f}% — OK")
-
                 # =============================================================
-                # [Arena.ai Agent / Патч: Анализ сигнала и ротация пар]
-                # RU: Анализ сигнала перед каждой сделкой. При отсутствии —
-                #     вызов state.on_skip() для своевременной ротации на другие пары.
-                # EN: Signal check before every single trade. On zero signals,
-                #     trigger state.on_skip() for dynamic asset rotation across pairs.
+                # [Arena.ai Agent / Патч: Параллельный сканер батчами по 3 пары + догоны шага 2+]
+                # RU: Параллельный опрос батчами по 3 пары. При активной серии (Шаг > 1)
+                #     сначала проверяется текущая пара; если нет сигнала — мгновенный поиск
+                #     лучшего сигнала на других парах пула с сохранением стека.
+                # EN: Parallel scanning in batches of 3. On active series (Step > 1),
+                #     first probe current pair; if NO_SIGNAL — immediately search remaining
+                #     pool pairs in batches of 3, preserving step, bet, and PnL.
                 # =============================================================
-                signal, entry_price, reason = await full_analysis(client, pair)
-                if signal is None:
-                    if reason == "NO_DATA":
-                        self.empty_candles_count += 1
-                        if self.empty_candles_count >= 5:
-                            logger.warning("API не отдаёт свечи 5 раз подряд — пауза 60 сек")
-                            await self.stopper.sleep(60)
-                            self.empty_candles_count = 0
+                is_active_series = self._is_series_active()
+                target_pair = None
+                target_signal = None
+                target_price = None
+
+                if is_active_series:
+                    current_pair = self.state.current_pair()
+                    cur_step = getattr(self.state, "adaptive_step", 1)
+                    cur_pnl = getattr(self.state, "adaptive_series_pnl", 0.0)
+                    cur_bet = getattr(self.state, "adaptive_bet", 1.0)
+                    logger.info(
+                        f"\n🎯 [ДОГОН: Шаг {cur_step}, Ставка ${cur_bet:.2f}, PnL: ${cur_pnl:+.2f}] "
+                        f"Проверяю текущую пару {current_pair}..."
+                    )
+
+                    # 1. Сначала проверяем текущую пару серии
+                    cur_probe = await scan_single_candidate(client, current_pair)
+                    if cur_probe.get("signal") in ("CALL", "PUT"):
+                        target_pair = current_pair
+                        target_signal = cur_probe["signal"]
+                        target_price = cur_probe["price"]
+                        self.state.current_payout = cur_probe.get("payout")
+                        logger.info(f"   ⚡ Сигнал подтвержден на текущей паре {current_pair} -> {target_signal} @ {target_price}")
+                    else:
+                        # 2. На текущей паре NO_SIGNAL — НЕ ЖДЕМ, сразу запускаем параллельный поиск по остальным парам батчами по 3!
+                        other_pairs = [p for p in self.state.pairs if p != current_pair]
+                        logger.info(
+                            f"   ⏸ На {current_pair} нет сигнала — мгновенный параллельный поиск догона "
+                            f"по остальным {len(other_pairs)} парам (батчами по 3)..."
+                        )
+                        best_other = await find_best_signal_batch(client, other_pairs, batch_size=3, stopper=self.stopper)
+                        if best_other:
+                            target_pair = best_other["pair"]
+                            target_signal = best_other["signal"]
+                            target_price = best_other["price"]
+                            self.state.set_current_pair(target_pair, reason=f"догон шага {cur_step}")
+                            self.state.current_payout = best_other.get("payout")
+                            logger.info(
+                                f"   🔄 Перенос догона Шаг {cur_step} на пару {target_pair} -> {target_signal} @ {target_price} "
+                                f"(Стек сохранен: Шаг {cur_step}, Ставка ${self.state.adaptive_bet:.2f}, PnL: ${self.state.adaptive_series_pnl:+.2f})"
+                            )
+                        else:
+                            logger.info(f"   ⏸ Нет сигнала ни на текущей паре, ни на остальных {len(other_pairs)} парах — пауза 2с")
+                            await self.stopper.sleep(2)
                             continue
-                    else:
-                        self.empty_candles_count = 0
-
-                    if self.state.on_skip() == "CHANGE_PAIR":
-                        logger.info(f"   🔄 Нет сигнала на {pair} — ротация на следующую пару {self.state.current_pair()}")
-                        await self.stopper.sleep(1)
-                        continue
-                    else:
-                        _pause = CFG.get("sr_cci_no_signal_pause_sec", 15) if CFG.get("strategy_mode") == "SR_CCI" else CFG.get("no_signal_pause_sec", 2)
-                        logger.info(f"   ⏸ Нет сигнала на {pair} — жду {_pause}с")
-                        await self.stopper.sleep(_pause)
-                        continue
                 else:
-                    self.empty_candles_count = 0
+                    # Серия НЕ активна (Шаг 1): сканируем пул пар параллельно батчами по 3
+                    logger.info(f"\n🔎 [ПОИСК ВХОДА (ШАГ 1)] Параллельное сканирование {len(self.state.pairs)} пар (батчами по 3)...")
+                    best = await find_best_signal_batch(client, self.state.pairs, batch_size=3, stopper=self.stopper)
+                    if best:
+                        target_pair = best["pair"]
+                        target_signal = best["signal"]
+                        target_price = best["price"]
+                        self.state.set_current_pair(target_pair, reason="сигнал шаг 1")
+                        self.state.current_payout = best.get("payout")
+                        logger.info(
+                            f"   ⚡ Вход Шаг 1: {target_pair} -> {target_signal} @ {target_price} "
+                            f"(WR 48ч: {best['wr']:.1f}%, Payout: {best['payout']}%)"
+                        )
+                    else:
+                        logger.info("   ⏸ Нет сигналов по всем парам — пауза 2с")
+                        await self.stopper.sleep(2)
+                        continue
 
+                self.empty_candles_count = 0
                 self.state.skip_streak = 0
                 if CFG.get("averaging_enabled", False):
                     is_win = await run_averaging_series(
-                        client, pair, signal, self.stopper, self.state, entry_price
+                        client, target_pair, target_signal, self.stopper, self.state, target_price
                     )
                 else:
                     is_win = await run_martingale_series(
-                        client, pair, signal, self.stopper, self.state, entry_price
+                        client, target_pair, target_signal, self.stopper, self.state, target_price
                     )
 
                 # RU: Логика двойного мартингейла / EN: Double martingale logic
@@ -854,7 +873,7 @@ class Trader:
 
                 if is_win is True:
                     self.state.on_win()
-                    logger.info(f"✅ Серия плюс — остаёмся на {pair}")
+                    logger.info(f"✅ Серия плюс — остаёмся на {target_pair}")
                     self.consecutive_losses = 0
                     if await self._check_drawdown(client):
                         return

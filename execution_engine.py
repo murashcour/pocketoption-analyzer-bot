@@ -35,7 +35,13 @@ from market_data import (
     get_current_price,
     get_current_price_from_forming_candle,
 )
-from pairs_manager import _ensure_good_payout, check_payout, get_payout_range
+from pairs_manager import (
+    _ensure_good_payout,
+    check_payout,
+    find_best_signal_batch,
+    get_payout_range,
+    scan_single_candidate,
+)
 from strategy_classic import get_adaptive_expiration
 from strategy_orchestrator import full_analysis
 
@@ -468,19 +474,21 @@ async def _open_step_analysis(client, pair: str, signal: str, entry_price: float
         if new_sig is None:
             if reason == "NO_DATA" and state is not None:
                 state.mark_bad_pair(pair, minutes=10)
-            logger.info(f"   ⏸ {step_idx+1}-я (анализ): нет сигнала на {pair} — смена пары")
-            if state is not None:
-                _old_pair = pair
-                state.change_pair(f"{step_idx+1}-я: нет сигнала")
-                pair = state.current_pair()
-                pairs_tried += 1
-                if pair == _old_pair:
-                    await stopper.sleep(CFG.get("no_signal_pause_sec", 5))
-            if pairs_tried >= max_pairs:
-                pass_number += 1
-                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
-                pairs_tried = 0
-            continue
+            logger.info(f"   ⏸ {step_idx+1}-я (анализ): нет сигнала на {pair} — мгновенный параллельный поиск по пулу (батчами по 3)...")
+            found_other = False
+            if state is not None and hasattr(state, "pairs") and len(state.pairs) > 1:
+                other_pairs = [p for p in state.pairs if p != pair]
+                best_other = await find_best_signal_batch(client, other_pairs, batch_size=3, stopper=stopper)
+                if best_other:
+                    pair = best_other["pair"]
+                    new_sig = best_other["signal"]
+                    new_entry = best_other["price"]
+                    state.set_current_pair(pair, reason=f"{step_idx+1}-я догон")
+                    logger.info(f"   🔄 Перенос шага {step_idx+1} на пару {pair} -> {new_sig} @ {new_entry}")
+                    found_other = True
+            if not found_other:
+                await stopper.sleep(2)
+                continue
         if new_sig != signal:
             logger.info(f"   ⚠ {step_idx+1}-я (анализ): сигнал изменился ({signal} → {new_sig}) — открываю новый")
         signal = new_sig
@@ -661,23 +669,21 @@ async def _open_step_loop(client, pair: str, steps: list, stopper, state, step_i
         if new_signal is None:
             if reason == "NO_DATA" and state is not None:
                 state.mark_bad_pair(pair, minutes=10)
-            logger.info(f"   ⏸ {step_name} (анализ): нет сигнала на {pair} — смена пары")
-            if state is not None:
-                _old_pair = pair
-                state.change_pair(f"{step_name} нет сигнала")
-                pair = state.current_pair()
-                pairs_tried += 1
-                if pair == _old_pair:
-                    _pause = CFG.get("no_signal_pause_sec", 60)
-                    logger.info(f"   ⏸ Пауза {_pause}с перед проверкой следующей пары (no_signal_pause_sec)")
-                    await stopper.sleep(_pause)
-                else:
-                    logger.info(f"   🔄 Пара сменилась ({_old_pair} → {pair}) — проверяю сразу")
-            if pairs_tried >= max_pairs:
-                pass_number += 1
-                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
-                pairs_tried = 0
-            continue
+            logger.info(f"   ⏸ {step_name} (анализ): нет сигнала на {pair} — мгновенный параллельный поиск по пулу (батчами по 3)...")
+            found_other = False
+            if state is not None and hasattr(state, "pairs") and len(state.pairs) > 1:
+                other_pairs = [p for p in state.pairs if p != pair]
+                best_other = await find_best_signal_batch(client, other_pairs, batch_size=3, stopper=stopper)
+                if best_other:
+                    pair = best_other["pair"]
+                    new_signal = best_other["signal"]
+                    new_entry = best_other["price"]
+                    state.set_current_pair(pair, reason=f"{step_name} догон")
+                    logger.info(f"   🔄 Перенос {step_name} на пару {pair} -> {new_signal} @ {new_entry}")
+                    found_other = True
+            if not found_other:
+                await stopper.sleep(2)
+                continue
 
         logger.info(f"   ✅ {step_name} (анализ): сигнал {new_signal} @ {new_entry}")
 

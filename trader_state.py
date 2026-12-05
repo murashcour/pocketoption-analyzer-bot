@@ -113,6 +113,22 @@ class TraderState:
             f"| лимит пропусков: {self.skip_limit}"
         )
 
+    def set_current_pair(self, pair: str, reason: str = ""):
+        """RU: Установка текущей пары с сохранением прогресса серии (Шаг, PnL, ставка)."""
+        if not pair:
+            return
+        if not self.pairs:
+            self.pairs = [pair]
+        elif pair not in self.pairs:
+            self.pairs.append(pair)
+        old = self.current_pair()
+        self.current_idx = self.pairs.index(pair)
+        self.skip_streak = 0
+        self.current_payout = None
+        if old != pair:
+            self.total_pair_changes += 1
+            logger.info(f"🔄 Переключение на пару ({reason or 'сигнал'}): {old} → {pair}")
+
     def update_pairs(self, new_pairs: List[str]):
         if not new_pairs:
             logger.warning("⚠️ Новый список пар пустой — оставляю старый")
