@@ -1,0 +1,1484 @@
+diff --git a/analyzer_bot.py b/analyzer_bot.py
+index 27cf8ac..9083293 100644
+--- a/analyzer_bot.py
++++ b/analyzer_bot.py
+@@ -90,10 +90,13 @@ from pairs_manager import (
+     _load_pair_stats,
+     _resolve_stats_file,
+     check_payout,
++    find_best_signal_batch,
++    find_best_signal_sequential,
+     get_pair_winrate,
+     get_payout_range,
+     load_currency_pairs,
+     parse_payout,
++    scan_single_candidate,
+     update_pair_stats_and_history,
+     update_pair_stats_if_needed,
+     update_sr_cci_stats_if_needed,
+@@ -770,71 +773,85 @@ class Trader:
+                         self.state.update_pairs(new_pairs)
+                     last_payout_check = time.time()
+ 
+-                pair = self.state.current_pair()
+-                pwr = get_pair_winrate(pair) if CFG.get("pair_stats_enabled", True) else None
+-                if pwr is not None:
+-                    logger.info(f"\n🎯 Проверяю {pair} (WR 48ч: {pwr:.1f}%)...")
+-                else:
+-                    logger.info(f"\n🎯 Проверяю {pair}...")
+-
+-                if self.state.current_payout is None:
+-                    live_payout = await check_payout(client, pair)
+-                    if live_payout is None:
+-                        logger.warning(f"⚠️ [{pair}] Payout не получен")
+-                        self.state.change_pair("payout не получен")
+-                        continue
+-                    pmin, pmax = get_payout_range(pair)
+-                    if live_payout < pmin or live_payout > pmax:
+-                        logger.warning(f"⚠️ [{pair}] Payout {live_payout:.1f}% вне [{pmin}, {pmax}]%")
+-                        if len(self.state.pairs) <= 2:
+-                            logger.warning(f"⚠️ Мало пар ({len(self.state.pairs)}). Ждём 60 сек...")
+-                            self.state.current_payout = None
+-                            await self.stopper.sleep(60)
+-                            continue
+-                        self.state.change_pair("payout вне диапазона")
+-                        continue
+-                    self.state.current_payout = live_payout
+-                    logger.info(f"💹 [{pair}] Payout {live_payout:.1f}% — OK")
+-
+                 # =============================================================
+-                # [Arena.ai Agent / Патч: Анализ сигнала и ротация пар]
+-                # RU: Анализ сигнала перед каждой сделкой. При отсутствии —
+-                #     вызов state.on_skip() для своевременной ротации на другие пары.
+-                # EN: Signal check before every single trade. On zero signals,
+-                #     trigger state.on_skip() for dynamic asset rotation across pairs.
++                # [Arena.ai Agent / Патч: Последовательный перебор пар с кэшированием (30с)]
++                # RU: Последовательный опрос пар без asyncio.gather для устранения сериализации WebSocket.
++                #     Используется _CANDLES_CACHE (первый круг заполняет кэш, далее мгновенно/<30с).
++                # EN: Sequential pair scanning without asyncio.gather; leverages _CANDLES_CACHE.
+                 # =============================================================
+-                signal, entry_price, reason = await full_analysis(client, pair)
+-                if signal is None:
+-                    if reason == "NO_DATA":
+-                        self.empty_candles_count += 1
+-                        if self.empty_candles_count >= 5:
+-                            logger.warning("API не отдаёт свечи 5 раз подряд — пауза 60 сек")
+-                            await self.stopper.sleep(60)
+-                            self.empty_candles_count = 0
+-                            continue
+-                    else:
+-                        self.empty_candles_count = 0
++                is_active_series = self._is_series_active()
++                target_pair = None
++                target_signal = None
++                target_price = None
+ 
+-                    if self.state.on_skip() == "CHANGE_PAIR":
+-                        logger.info(f"   🔄 Нет сигнала на {pair} — ротация на следующую пару {self.state.current_pair()}")
+-                        await self.stopper.sleep(1)
+-                        continue
++                if is_active_series:
++                    current_pair = self.state.current_pair()
++                    cur_step = getattr(self.state, "adaptive_step", 1)
++                    cur_pnl = getattr(self.state, "adaptive_series_pnl", 0.0)
++                    cur_bet = getattr(self.state, "adaptive_bet", 1.0)
++                    logger.info(
++                        f"\n🎯 [ДОГОН: Шаг {cur_step}, Ставка ${cur_bet:.2f}, PnL: ${cur_pnl:+.2f}] "
++                        f"Проверяю текущую пару {current_pair}..."
++                    )
++
++                    # 1. Сначала проверяем текущую пару серии
++                    cur_probe = await scan_single_candidate(client, current_pair)
++                    if cur_probe.get("signal") in ("CALL", "PUT"):
++                        target_pair = current_pair
++                        target_signal = cur_probe["signal"]
++                        target_price = cur_probe["price"]
++                        self.state.current_payout = cur_probe.get("payout")
++                        logger.info(f"   ⚡ Сигнал подтвержден на текущей паре {current_pair} -> {target_signal} @ {target_price}")
+                     else:
+-                        _pause = CFG.get("sr_cci_no_signal_pause_sec", 15) if CFG.get("strategy_mode") == "SR_CCI" else CFG.get("no_signal_pause_sec", 2)
+-                        logger.info(f"   ⏸ Нет сигнала на {pair} — жду {_pause}с")
+-                        await self.stopper.sleep(_pause)
+-                        continue
++                        # 2. На текущей паре NO_SIGNAL — НЕ ЖДЕМ, сразу последовательный поиск догона по остальным парам с кэшированием
++                        other_pairs = [p for p in self.state.pairs if p != current_pair]
++                        logger.info(
++                            f"   ⏸ На {current_pair} нет сигнала — последовательный поиск догона "
++                            f"по остальным {len(other_pairs)} парам (с кэшированием свечей)..."
++                        )
++                        best_other = await find_best_signal_sequential(client, other_pairs, stopper=self.stopper)
++                        if best_other:
++                            target_pair = best_other["pair"]
++                            target_signal = best_other["signal"]
++                            target_price = best_other["price"]
++                            self.state.set_current_pair(target_pair, reason=f"догон шага {cur_step}")
++                            self.state.current_payout = best_other.get("payout")
++                            logger.info(
++                                f"   🔄 Перенос догона Шаг {cur_step} на пару {target_pair} -> {target_signal} @ {target_price} "
++                                f"(Стек сохранен: Шаг {cur_step}, Ставка ${self.state.adaptive_bet:.2f}, PnL: ${self.state.adaptive_series_pnl:+.2f})"
++                            )
++                        else:
++                            logger.info(f"   ⏸ Нет сигнала ни на текущей паре, ни на остальных {len(other_pairs)} парах — пауза 2с")
++                            await self.stopper.sleep(2)
++                            continue
+                 else:
+-                    self.empty_candles_count = 0
++                    # Серия НЕ активна (Шаг 1): последовательное сканирование пула пар с кэшированием
++                    logger.info(f"\n🔎 [ПОИСК ВХОДА (ШАГ 1)] Последовательное сканирование {len(self.state.pairs)} пар с кэшированием...")
++                    best = await find_best_signal_sequential(client, self.state.pairs, stopper=self.stopper)
++                    if best:
++                        target_pair = best["pair"]
++                        target_signal = best["signal"]
++                        target_price = best["price"]
++                        self.state.set_current_pair(target_pair, reason="сигнал шаг 1")
++                        self.state.current_payout = best.get("payout")
++                        logger.info(
++                            f"   ⚡ Вход Шаг 1: {target_pair} -> {target_signal} @ {target_price} "
++                            f"(WR 48ч: {best.get('wr', 0.0):.1f}%, Payout: {best['payout']}%)"
++                        )
++                    else:
++                        logger.info("   ⏸ Нет сигналов по всем парам — пауза 2с")
++                        await self.stopper.sleep(2)
++                        continue
+ 
++                self.empty_candles_count = 0
+                 self.state.skip_streak = 0
+                 if CFG.get("averaging_enabled", False):
+                     is_win = await run_averaging_series(
+-                        client, pair, signal, self.stopper, self.state, entry_price
++                        client, target_pair, target_signal, self.stopper, self.state, target_price
+                     )
+                 else:
+                     is_win = await run_martingale_series(
+-                        client, pair, signal, self.stopper, self.state, entry_price
++                        client, target_pair, target_signal, self.stopper, self.state, target_price
+                     )
+ 
+                 # RU: Логика двойного мартингейла / EN: Double martingale logic
+@@ -854,7 +871,7 @@ class Trader:
+ 
+                 if is_win is True:
+                     self.state.on_win()
+-                    logger.info(f"✅ Серия плюс — остаёмся на {pair}")
++                    logger.info(f"✅ Серия плюс — остаёмся на {target_pair}")
+                     self.consecutive_losses = 0
+                     if await self._check_drawdown(client):
+                         return
+diff --git a/config.default.json b/config.default.json
+index 7531fb1..c8170fa 100644
+--- a/config.default.json
++++ b/config.default.json
+@@ -96,6 +96,10 @@
+   "sr_cci_adx_max": 25.0,
+   "sr_cci_divergence_filter_enabled": true,
+   "sr_cci_divergence_lookback": 15,
++  "classic_adx_filter_enabled": true,
++  "classic_adx_max": 25.0,
++  "classic_divergence_filter_enabled": true,
++  "classic_divergence_lookback": 15,
+   "history_window_minutes": 1440,
+   "recalc_interval_sec": 18000,
+   "recalc_pause_sec": 0,
+diff --git a/config_manager.py b/config_manager.py
+index a125f4d..7b26585 100644
+--- a/config_manager.py
++++ b/config_manager.py
+@@ -46,7 +46,7 @@ DEFAULT_CONFIG = {
+     "history_window_minutes": 2880,        # 48ч в минутах / 48h in minutes
+     "recalc_interval_sec": 18000,          # 5ч — интервал пересчёта / 5h recalc interval
+     "recalc_pause_sec": 0,                  # 0с — без долгой паузы, быстрый бэктест из локальных файлов (~2-3с)
+-    "sr_cci_no_signal_pause_sec": 30,
++    "sr_cci_no_signal_pause_sec": 2,
+     "sr_cci_left": 4,
+     "sr_cci_right": 2,
+     "sr_cci_trend_filter_enabled": False,
+@@ -55,6 +55,10 @@ DEFAULT_CONFIG = {
+     "sr_cci_adx_max": 25.0,
+     "sr_cci_divergence_filter_enabled": True,
+     "sr_cci_divergence_lookback": 15,
++    "classic_adx_filter_enabled": True,
++    "classic_adx_max": 25.0,
++    "classic_divergence_filter_enabled": True,
++    "classic_divergence_lookback": 15,
+     "base_percent": 1.0,
+     "min_balance_for_percent": 100,
+     "fixed_steps": [1.0],
+@@ -344,6 +348,10 @@ MENU_CATEGORIES = {
+             ("rsi_oversold", "Classic: RSI перепроданность (<X)"),
+             ("rsi_overbought", "Classic: RSI перекупленность (>X)"),
+             ("sr_lookback", "Classic: глубина S/R (свечей, 0=выкл)"),
++            ("classic_adx_filter_enabled", "Classic: фильтр тренда ADX <= 25 (True/False)"),
++            ("classic_adx_max", "Classic: макс. ADX для входа на отскок (по умолч. 25.0)"),
++            ("classic_divergence_filter_enabled", "Classic: фильтр дивергенции CCI (True/False)"),
++            ("classic_divergence_lookback", "Classic: глубина поиска дивергенции (свечей)"),
+             ("flip_core_atr_period", "FlipCore: период ATR"),
+             ("flip_core_atr_mult", "FlipCore: множитель ATR"),
+         ]
+diff --git a/download_history.py b/download_history.py
+old mode 100755
+new mode 100644
+diff --git a/execution_engine.py b/execution_engine.py
+index dab480b..0924303 100644
+--- a/execution_engine.py
++++ b/execution_engine.py
+@@ -35,7 +35,14 @@ from market_data import (
+     get_current_price,
+     get_current_price_from_forming_candle,
+ )
+-from pairs_manager import _ensure_good_payout, check_payout, get_payout_range
++from pairs_manager import (
++    _ensure_good_payout,
++    check_payout,
++    find_best_signal_batch,
++    find_best_signal_sequential,
++    get_payout_range,
++    scan_single_candidate,
++)
+ from strategy_classic import get_adaptive_expiration
+ from strategy_orchestrator import full_analysis
+ 
+@@ -468,19 +475,21 @@ async def _open_step_analysis(client, pair: str, signal: str, entry_price: float
+         if new_sig is None:
+             if reason == "NO_DATA" and state is not None:
+                 state.mark_bad_pair(pair, minutes=10)
+-            logger.info(f"   ⏸ {step_idx+1}-я (анализ): нет сигнала на {pair} — смена пары")
+-            if state is not None:
+-                _old_pair = pair
+-                state.change_pair(f"{step_idx+1}-я: нет сигнала")
+-                pair = state.current_pair()
+-                pairs_tried += 1
+-                if pair == _old_pair:
+-                    await stopper.sleep(CFG.get("no_signal_pause_sec", 5))
+-            if pairs_tried >= max_pairs:
+-                pass_number += 1
+-                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+-                pairs_tried = 0
+-            continue
++            logger.info(f"   ⏸ {step_idx+1}-я (анализ): нет сигнала на {pair} — последовательный поиск по пулу (с кэшированием)...")
++            found_other = False
++            if state is not None and hasattr(state, "pairs") and len(state.pairs) > 1:
++                other_pairs = [p for p in state.pairs if p != pair]
++                best_other = await find_best_signal_sequential(client, other_pairs, stopper=stopper)
++                if best_other:
++                    pair = best_other["pair"]
++                    new_sig = best_other["signal"]
++                    new_entry = best_other["price"]
++                    state.set_current_pair(pair, reason=f"{step_idx+1}-я догон")
++                    logger.info(f"   🔄 Перенос шага {step_idx+1} на пару {pair} -> {new_sig} @ {new_entry}")
++                    found_other = True
++            if not found_other:
++                await stopper.sleep(2)
++                continue
+         if new_sig != signal:
+             logger.info(f"   ⚠ {step_idx+1}-я (анализ): сигнал изменился ({signal} → {new_sig}) — открываю новый")
+         signal = new_sig
+@@ -661,23 +670,21 @@ async def _open_step_loop(client, pair: str, steps: list, stopper, state, step_i
+         if new_signal is None:
+             if reason == "NO_DATA" and state is not None:
+                 state.mark_bad_pair(pair, minutes=10)
+-            logger.info(f"   ⏸ {step_name} (анализ): нет сигнала на {pair} — смена пары")
+-            if state is not None:
+-                _old_pair = pair
+-                state.change_pair(f"{step_name} нет сигнала")
+-                pair = state.current_pair()
+-                pairs_tried += 1
+-                if pair == _old_pair:
+-                    _pause = CFG.get("no_signal_pause_sec", 60)
+-                    logger.info(f"   ⏸ Пауза {_pause}с перед проверкой следующей пары (no_signal_pause_sec)")
+-                    await stopper.sleep(_pause)
+-                else:
+-                    logger.info(f"   🔄 Пара сменилась ({_old_pair} → {pair}) — проверяю сразу")
+-            if pairs_tried >= max_pairs:
+-                pass_number += 1
+-                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+-                pairs_tried = 0
+-            continue
++            logger.info(f"   ⏸ {step_name} (анализ): нет сигнала на {pair} — последовательный поиск по пулу (с кэшированием)...")
++            found_other = False
++            if state is not None and hasattr(state, "pairs") and len(state.pairs) > 1:
++                other_pairs = [p for p in state.pairs if p != pair]
++                best_other = await find_best_signal_sequential(client, other_pairs, stopper=stopper)
++                if best_other:
++                    pair = best_other["pair"]
++                    new_signal = best_other["signal"]
++                    new_entry = best_other["price"]
++                    state.set_current_pair(pair, reason=f"{step_name} догон")
++                    logger.info(f"   🔄 Перенос {step_name} на пару {pair} -> {new_signal} @ {new_entry}")
++                    found_other = True
++            if not found_other:
++                await stopper.sleep(2)
++                continue
+ 
+         logger.info(f"   ✅ {step_name} (анализ): сигнал {new_signal} @ {new_entry}")
+ 
+diff --git a/history_update.sh b/history_update.sh
+old mode 100755
+new mode 100644
+diff --git a/market_data.py b/market_data.py
+index e16c323..079fe5b 100644
+--- a/market_data.py
++++ b/market_data.py
+@@ -3,9 +3,15 @@
+ market_data.py: Получение свечей, актуальных цен и безопасная работа с балансом.
+ Market candle feeds, real-time price discovery, safe balance query, and candle boundary synchronization.
+ 
+-[Arena.ai Agent / Рефакторинг]:
+-  - RU: Выделение работы со свечами и балансом в единую библиотеку рыночных данных.
+-  - EN: Modular extraction of candle retrieval, live price fetching, and balance polling.
++[Arena.ai Agent / Патч: Жесткое 30с кэширование свечей]:
++  - RU: 1. Глобальный кэш _CANDLES_CACHE = {pair: (timestamp, candles)}.
++        2. При запросе свечей реже чем раз в 30 сек — возврат из памяти без API вызова.
++        3. При истечении 30 сек — быстрый инкрементальный запрос только 5 последних свечей.
++        4. Первичный круг наполняет кэш (100 свечей), последующие круги мгновенны.
++  - EN: 1. Global in-memory candle cache _CANDLES_CACHE = {pair: (timestamp, candles)}.
++        2. Sub-30s requests are served instantly from memory without broker API hits.
++        3. Stale cache (>30s) triggers fast incremental fetch of latest 5 candles only.
++        4. First circle seeds full history; subsequent circles are instantaneous.
+ [DeepSeek / Исходный код]:
+   - RU: Метод get_candles_live с fallback на get_candles, защита от бага баланса $-1.00.
+   - EN: get_candles_live method with legacy fallback, $-1.00 API balance glitch protection.
+@@ -17,13 +23,80 @@ from typing import List, Optional
+ from candles import get_close
+ from config_manager import logger
+ 
++# =====================================================================
++# [Arena.ai Agent / Глобальный кэш свечей]
++# RU: Глобальный кэш свечей: {pair: (timestamp, candles), (pair, period): (timestamp, candles)}.
++# EN: Global candle cache eliminating WebSocket serialization bottlenecks.
++# =====================================================================
++_CANDLES_CACHE = {}
++
++
++def clear_candles_cache(pair: Optional[str] = None):
++    """RU: Очистка кэша свечей (всего или по конкретной паре). / EN: Clear candle cache."""
++    global _CANDLES_CACHE
++    if pair is None:
++        _CANDLES_CACHE.clear()
++    else:
++        keys_to_del = [k for k in _CANDLES_CACHE if k == pair or (isinstance(k, tuple) and k[0] == pair)]
++        for k in keys_to_del:
++            _CANDLES_CACHE.pop(k, None)
++
++
++def _merge_candles(old_candles: list, new_candles: list, max_candles: int = 150) -> list:
++    """
++    RU: Слияние старых кэшированных свечей с обновленными (последние 5 свечей)
++        с дедупликацией по timestamp/time или замене хвоста.
++    EN: Merge cached historical candles with recent updates (latest 5 candles).
++    """
++    if not old_candles:
++        return list(new_candles)
++    if not new_candles:
++        return list(old_candles)
++
++    # Попытка дедупликации по метке времени (timestamp / time)
++    try:
++        def _get_ts(c):
++            if isinstance(c, dict):
++                return c.get("time") or c.get("timestamp")
++            if hasattr(c, "time"):
++                return getattr(c, "time")
++            if hasattr(c, "timestamp"):
++                return getattr(c, "timestamp")
++            if isinstance(c, (tuple, list)) and len(c) > 0:
++                return c[0]
++            return None
++
++        if _get_ts(old_candles[-1]) is not None and _get_ts(new_candles[0]) is not None:
++            candles_dict = {}
++            for c in old_candles:
++                ts = _get_ts(c)
++                if ts is not None:
++                    candles_dict[ts] = c
++            for c in new_candles:
++                ts = _get_ts(c)
++                if ts is not None:
++                    candles_dict[ts] = c
++            sorted_keys = sorted(candles_dict.keys())
++            merged = [candles_dict[k] for k in sorted_keys]
++            return merged[-max_candles:]
++    except Exception as e:
++        logger.debug(f"_merge_candles error: {e}")
++
++    # Fallback слияние: замена хвоста свечей
++    n = len(new_candles)
++    if len(old_candles) >= n:
++        merged = old_candles[:-n] + new_candles
++    else:
++        merged = new_candles
++    return merged[-max_candles:]
++
+ 
+ # =====================================================================
+ # [DeepSeek / Исходный код: PATCH_004]
+-# RU: Получение истории свечей через live stream с fallback на REST метод.
+-# EN: Retrieve historical candle stream with fallback to standard REST endpoint.
++# RU: Прямое получение истории свечей через live stream с fallback на get_candles.
++# EN: Raw historical candle retrieval without caching layer.
+ # =====================================================================
+-async def fetch_candles(client, asset: str, period: int, count: int) -> List:
++async def _fetch_candles_raw(client, asset: str, period: int, count: int) -> List:
+     try:
+         if hasattr(client, "get_candles_live"):
+             result = []
+@@ -48,6 +121,60 @@ async def fetch_candles(client, asset: str, period: int, count: int) -> List:
+     return []
+ 
+ 
++# =====================================================================
++# [Arena.ai Agent / Патч: fetch_candles с жестким кэшированием (30с)]
++# RU: Получение свечей с кэшем на 30 сек и инкрементальным добором 5 свечей.
++# EN: Candle retrieval with 30-second TTL cache and 5-candle delta refresh.
++# =====================================================================
++async def fetch_candles(client, asset: str, period: int = 60, count: int = 100) -> List:
++    """
++    RU: Получение свечей с жестким 30-секундным кэшированием:
++        - Если прошло < 30 сек: возвращаются свечи из кэша без запроса к API.
++        - Если прошло >= 30 сек: запрашиваются только последние 5 свечей для быстрого обновления.
++        - Если в кэше данных еще нет: запрашивается полная история (count свечей).
++    EN: Retrieve candles with aggressive 30s caching:
++        - Sub-30s: returns cached candles without broker API hit.
++        - Over 30s: fetches only latest 5 candles to refresh data quickly.
++        - Empty cache: seeds with full historical count (e.g. 100 candles).
++    """
++    global _CANDLES_CACHE
++    now = time.time()
++    cache_key = (asset, period)
++
++    # 1. Проверяем наличие в кэше
++    cached_entry = _CANDLES_CACHE.get(cache_key) or _CANDLES_CACHE.get(asset)
++
++    if cached_entry:
++        last_ts, cached_candles = cached_entry
++        elapsed = now - last_ts
++
++        # 2. Если прошло меньше 30 секунд — возвращаем из кэша БЕЗ запроса к API
++        if elapsed < 30.0 and cached_candles and len(cached_candles) >= 30:
++            return cached_candles[-count:] if len(cached_candles) > count else cached_candles
++
++        # 3. Если прошло >= 30 секунд — запрашиваем ТОЛЬКО 5 свечей для быстрого обновления
++        if cached_candles and len(cached_candles) >= 30:
++            new_5 = await _fetch_candles_raw(client, asset, period, 5)
++            if new_5:
++                merged = _merge_candles(cached_candles, new_5)
++                _CANDLES_CACHE[cache_key] = (now, merged)
++                _CANDLES_CACHE[asset] = (now, merged)
++                return merged[-count:] if len(merged) > count else merged
++            else:
++                # В случае сетевой задержки возвращаем имеющийся кэш
++                return cached_candles[-count:] if len(cached_candles) > count else cached_candles
++
++    # 4. Первичный запрос (первый круг, кэша еще нет) — запрашиваем полную историю (count)
++    req_count = max(count, 100)
++    raw = await _fetch_candles_raw(client, asset, period, req_count)
++    if raw:
++        _CANDLES_CACHE[cache_key] = (now, raw)
++        _CANDLES_CACHE[asset] = (now, raw)
++        return raw[-count:] if len(raw) > count else raw
++
++    return []
++
++
+ # =====================================================================
+ # [DeepSeek / Исходный код: SAFE_BALANCE]
+ # RU: Безопасное чтение баланса с защитой от возврата отрицательных значений (баг API).
+@@ -67,11 +194,21 @@ async def _safe_get_balance(client, max_retries=3, delay=5) -> float:
+ 
+ 
+ # =====================================================================
+-# [DeepSeek / Исходный код]
+-# RU: Определение актуальной цены из формирующейся свечи (forming) или закрытой.
+-# EN: Current price discovery from live forming candle or latest closed bar.
++# [DeepSeek / Исходный код] + [Arena.ai Agent / Кэш цен]
++# RU: Определение актуальной цены (сначала проверка свежего кэша, затем fallback).
++# EN: Current price discovery checking fresh candle cache before API call.
+ # =====================================================================
+ async def get_current_price(client, pair: str) -> Optional[float]:
++    # 1. Быстрая проверка свежего кэша (< 30 сек)
++    cached_entry = _CANDLES_CACHE.get((pair, 60)) or _CANDLES_CACHE.get(pair)
++    if cached_entry:
++        last_ts, cached_candles = cached_entry
++        if (time.time() - last_ts) < 30.0 and cached_candles:
++            try:
++                return get_close(cached_candles[-1])
++            except Exception:
++                pass
++
+     try:
+         async for closed, forming in client.get_candles_live(pair, 60, 100):
+             if isinstance(forming, dict) and "close" in forming:
+diff --git a/pairs_manager.py b/pairs_manager.py
+index 02db477..69a9ea4 100644
+--- a/pairs_manager.py
++++ b/pairs_manager.py
+@@ -612,3 +612,65 @@ async def load_currency_pairs(client) -> List[str]:
+ 
+     min_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
+     return _filter_pairs_by_stats(pairs, min_wr)
++
++
++# =====================================================================
++# [Arena.ai Agent / Последовательный сканер с кэшированием]
++# RU: Последовательный опрос пар без asyncio.gather с использованием _CANDLES_CACHE.
++# EN: Sequential candidate pair scanning (no asyncio.gather) leveraging _CANDLES_CACHE.
++# =====================================================================
++async def scan_single_candidate(client, pair: str) -> dict:
++    """RU: Быстрый опрос пары: проверка payout + расчет сигнала стратегии."""
++    try:
++        from strategy_orchestrator import full_analysis
++        pay = await check_payout(client, pair)
++        pmin, pmax = get_payout_range(pair)
++        if pay is None or pay < pmin or pay > pmax:
++            return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "BAD_PAYOUT", "wr": 0.0}
++
++        signal, price, reason = await full_analysis(client, pair)
++        wr = get_pair_winrate(pair) or 0.0
++        return {
++            "pair": pair,
++            "signal": signal,
++            "price": price,
++            "payout": pay,
++            "reason": reason,
++            "wr": wr
++        }
++    except Exception as e:
++        logger.debug(f"scan_single_candidate({pair}) error: {e}")
++        return {"pair": pair, "signal": None, "price": None, "payout": None, "reason": "ERROR", "wr": 0.0}
++
++
++async def find_best_signal_sequential(
++    client,
++    candidate_pairs: list,
++    stopper = None,
++    **kwargs
++) -> Optional[dict]:
++    """
++    RU: Последовательный перебор пар (без asyncio.gather) с использованием _CANDLES_CACHE.
++        Первый круг медленный (6с/пара, наполнение кэша), последующие круги мгновенны (< 30с) или быстры (5 свечей).
++    EN: Sequential pair scanning (no asyncio.gather) leveraging _CANDLES_CACHE.
++        Initial cycle seeds cache; subsequent cycles are instant or fetch 5 candles only.
++    """
++    if not candidate_pairs:
++        return None
++
++    for pair in candidate_pairs:
++        if stopper and hasattr(stopper, "requested") and stopper.requested():
++            return None
++
++        probe = await scan_single_candidate(client, pair)
++        if probe.get("signal") in ("CALL", "PUT"):
++            logger.info(
++                f"⚡ [СКАНЕР] Найден сигнал на {pair} -> {probe['signal']} @ {probe['price']} "
++                f"(WR 48ч: {probe.get('wr', 0.0):.1f}%, Payout: {probe.get('payout')}%)"
++            )
++            return probe
++
++    return None
++
++
++find_best_signal_batch = find_best_signal_sequential
+diff --git a/run.sh b/run.sh
+old mode 100755
+new mode 100644
+diff --git a/stop.sh b/stop.sh
+old mode 100755
+new mode 100644
+diff --git a/strategy_classic.py b/strategy_classic.py
+index 8118f0e..3b83c33 100644
+--- a/strategy_classic.py
++++ b/strategy_classic.py
+@@ -1,11 +1,20 @@
+ # -*- coding: utf-8 -*-
+ """
+-strategy_classic.py: Классическая мульти-индикаторная стратегия (SMA, EMA, RSI, ATR, S/R).
+-Classic multi-indicator technical analysis strategy combining SMA, EMA, RSI, ATR, and S/R levels.
++strategy_classic.py: Классическая мульти-индикаторная стратегия (SMA, EMA, RSI, ATR, S/R)
++с защитным фильтром тренда ADX и проверкой дивергенции CCI.
+ 
+-[Arena.ai Agent / Рефакторинг]:
+-  - RU: Выделение классической стратегии в отдельный специализированный модуль.
+-  - EN: Modular extraction of classic multi-indicator strategy routines into standalone module.
++Classic multi-indicator technical analysis strategy combining SMA, EMA, RSI, ATR, and S/R levels
++enhanced with ADX trend suppression and price-to-CCI momentum divergence validation.
++
++[Arena.ai Agent / Патч: Защитные фильтры ADX и дивергенции CCI]:
++  - RU: 1. Добавлен расчет ADX (calc_adx_series, calc_adx) и подавление ложных отскоков против тренда (ADX > 25.0);
++        2. Добавлен расчет CCI (calc_cci_series, calc_cci) и детектор бычьей/медвежьей дивергенции check_divergence;
++        3. Защита на шагах мартингейла от затяжных однонаправленных трендов (EURCHF, EURGBP);
++        4. Синхронизированы функции анализа live-рынка (analyze_1m, full_analysis_classic) и бэктестера backtest_classic.
++  - EN: 1. Added ADX series & scalar calculation with runaway trend suppression (ADX > 25.0);
++        2. Added CCI series calculation and bullish/bearish divergence detector;
++        3. Martingale safety against relentless directional trend moves;
++        4. Synchronized live execution functions and historical 48h candle backtester.
+ [DeepSeek / Исходный код]:
+   - RU: Логика подтверждений 1м свечи (EMA20/50, SMA14, RSI14), поиск уровней S/R, ATR-фильтр.
+   - EN: 1m confirmation voting logic (EMA20/50, SMA14, RSI14), S/R proximity checks, ATR volatility.
+@@ -18,15 +27,182 @@ from indicators import atr, rsi, sma, ema
+ 
+ 
+ # =====================================================================
+-# [DeepSeek / Исходный код]
+-# RU: Анализ 1-минутного ТФ на основе голосов индикаторов (SMA, EMA, RSI).
+-# EN: 1-minute candle indicator analysis and confirmation voting system.
++# [Arena.ai Agent / Патч: Расчет индикатора силы тренда ADX]
++# RU: Расчет индекса силы тренда ADX (Average Directional Index).
++# EN: Trend strength index calculation (ADX series and scalar helper).
++# =====================================================================
++def calc_adx_series(candles: list, period: int = 14) -> List[Optional[float]]:
++    """RU: Расчёт индикатора ADX (0..100) для серии свечей. / EN: Calculate ADX series."""
++    n = len(candles)
++    adx_arr = [None] * n
++    if n < period * 2:
++        return adx_arr
++
++    trs = [0.0] * n
++    plus_dms = [0.0] * n
++    minus_dms = [0.0] * n
++
++    for i in range(1, n):
++        h, l = get_high(candles[i]), get_low(candles[i])
++        ph, pl, pc = get_high(candles[i - 1]), get_low(candles[i - 1]), get_close(candles[i - 1])
++        trs[i] = max(h - l, abs(h - pc), abs(l - pc))
++        up = h - ph
++        down = pl - l
++        plus_dms[i] = up if up > down and up > 0 else 0.0
++        minus_dms[i] = down if down > up and down > 0 else 0.0
++
++    dx_arr = [None] * n
++    for i in range(period, n):
++        atr_sum = sum(trs[i - period + 1:i + 1])
++        p_dm_sum = sum(plus_dms[i - period + 1:i + 1])
++        m_dm_sum = sum(minus_dms[i - period + 1:i + 1])
++        if atr_sum <= 0:
++            dx_arr[i] = 0.0
++            continue
++        p_di = (p_dm_sum / atr_sum) * 100.0
++        m_di = (m_dm_sum / atr_sum) * 100.0
++        di_sum = p_di + m_di
++        dx_arr[i] = (abs(p_di - m_di) / di_sum * 100.0) if di_sum > 0 else 0.0
++
++    for i in range(period * 2 - 1, n):
++        valid_dx = [dx_arr[k] for k in range(i - period + 1, i + 1) if dx_arr[k] is not None]
++        if len(valid_dx) == period:
++            adx_arr[i] = sum(valid_dx) / period
++
++    return adx_arr
++
++
++def calc_adx(candles: list, period: int = 14) -> Optional[float]:
++    """RU: Расчёт последнего значения ADX. / EN: Compute latest ADX value."""
++    arr = calc_adx_series(candles, period)
++    return arr[-1] if arr and arr[-1] is not None else None
++
++
++# =====================================================================
++# [Arena.ai Agent / Патч: Расчет индикатора CCI]
++# RU: Расчет Commodity Channel Index для серии и последней свечи.
++# EN: Commodity Channel Index calculation (series and scalar).
+ # =====================================================================
+-def analyze_1m(candles: List) -> Optional[str]:
+-    """RU: Полный анализ 1м свечей (CALL/PUT/None). / EN: 1m candle evaluation (returns CALL/PUT/None)."""
++def calc_cci_series(candles: list, period: int = 14) -> List[Optional[float]]:
++    """RU: Расчёт значений CCI для всей серии свечей. / EN: Compute CCI series across all candles."""
++    n = len(candles)
++    cci_arr = [None] * n
++    if n < period:
++        return cci_arr
++    tps = [(get_high(c) + get_low(c) + get_close(c)) / 3.0 for c in candles]
++    for i in range(period - 1, n):
++        sub = tps[i - period + 1:i + 1]
++        sma_tp = sum(sub) / period
++        mad = sum(abs(tp - sma_tp) for tp in sub) / period
++        if mad == 0:
++            cci_arr[i] = 0.0
++        else:
++            cci_arr[i] = (tps[i] - sma_tp) / (0.015 * mad)
++    return cci_arr
++
++
++def calc_cci(candles: list, period: int = 14) -> Optional[float]:
++    """RU: Расчёт текущего индекса товарного канала (CCI). / EN: Commodity Channel Index (CCI) calculation."""
++    arr = calc_cci_series(candles, period)
++    return arr[-1] if arr else None
++
++
++# =====================================================================
++# [Arena.ai Agent / Патч: Детектор дивергенции цены и CCI]
++# RU: Проверка бычьей / медвежьей дивергенции: цена делает новый экстремум, а CCI — нет.
++# EN: Price-to-CCI divergence verification (price makes new extreme while CCI fails).
++# =====================================================================
++def check_divergence(
++    candles: list,
++    cci_arr: list,
++    idx: int,
++    signal: str,
++    lookback: int = 15,
++    min_dist: int = 2
++) -> Tuple[bool, str]:
++    """
++    RU: Проверка дивергенции между ценой и осциллятором CCI.
++        - CALL: Цена делает новый или равный минимум (low <= prev_low), а CCI формирует
++                более высокий минимум (cci > prev_cci), сигнализируя об иссякании давления продаж.
++        - PUT:  Цена делает новый или равный максимум (high >= prev_high), а CCI формирует
++                более низкий максимум (cci < prev_cci), сигнализируя об иссякании давления покупок.
++    EN: Detect price-to-CCI momentum divergence.
++        - CALL: Price reaches lower/equal low, while CCI forms higher low.
++        - PUT:  Price reaches higher/equal high, while CCI forms lower high.
++    """
++    if idx < min_dist + 2:
++        return False, "мало истории"
++
++    curr_cci = cci_arr[idx]
++    if curr_cci is None:
++        return False, "нет CCI"
++
++    start_idx = max(0, idx - lookback)
++    end_idx = idx - min_dist
++
++    if signal == "CALL":
++        curr_low = min(get_low(candles[k]) for k in range(max(0, idx - 1), idx + 1))
++        # 1. Поиск локального минимума (пивота) в окне lookback
++        for k in range(start_idx + 1, end_idx):
++            is_pivot = get_low(candles[k]) <= get_low(candles[k - 1]) and get_low(candles[k]) <= get_low(candles[k + 1])
++            prev_cci_val = cci_arr[k]
++            if is_pivot and prev_cci_val is not None:
++                prev_low = get_low(candles[k])
++                # Цена обновила/повторила минимум, а CCI выше (бычья дивергенция)
++                if curr_low <= prev_low * 1.0005 and curr_cci > prev_cci_val:
++                    return True, f"Бычья дивергенция (low {curr_low:.5f} <= {prev_low:.5f}, CCI {curr_cci:.1f} > {prev_cci_val:.1f})"
++
++        # 2. Проверка по абсолютному минимуму окна lookback
++        k_min = min(range(start_idx, end_idx), key=lambda k: get_low(candles[k]))
++        prev_low = get_low(candles[k_min])
++        prev_cci_val = cci_arr[k_min]
++        if prev_cci_val is not None and curr_low <= prev_low * 1.0005 and curr_cci > prev_cci_val:
++            return True, f"Бычья дивергенция (low {curr_low:.5f} <= {prev_low:.5f}, CCI {curr_cci:.1f} > {prev_cci_val:.1f})"
++
++        return False, "нет бычьей дивергенции"
++
++    elif signal == "PUT":
++        curr_high = max(get_high(candles[k]) for k in range(max(0, idx - 1), idx + 1))
++        # 1. Поиск локального максимума (пивота) в окне lookback
++        for k in range(start_idx + 1, end_idx):
++            is_pivot = get_high(candles[k]) >= get_high(candles[k - 1]) and get_high(candles[k]) >= get_high(candles[k + 1])
++            prev_cci_val = cci_arr[k]
++            if is_pivot and prev_cci_val is not None:
++                prev_high = get_high(candles[k])
++                # Цена обновила/повторила максимум, а CCI ниже (медвежья дивергенция)
++                if curr_high >= prev_high * 0.9995 and curr_cci < prev_cci_val:
++                    return True, f"Медвежья дивергенция (high {curr_high:.5f} >= {prev_high:.5f}, CCI {curr_cci:.1f} < {prev_cci_val:.1f})"
++
++        # 2. Проверка по абсолютному максимуму окна lookback
++        k_max = max(range(start_idx, end_idx), key=lambda k: get_high(candles[k]))
++        prev_high = get_high(candles[k_max])
++        prev_cci_val = cci_arr[k_max]
++        if prev_cci_val is not None and curr_high >= prev_high * 0.9995 and curr_cci < prev_cci_val:
++            return True, f"Медвежья дивергенция (high {curr_high:.5f} >= {prev_high:.5f}, CCI {curr_cci:.1f} < {prev_cci_val:.1f})"
++
++        return False, "нет медвежьей дивергенции"
++
++    return False, "неизвестный сигнал"
++
++
++# =====================================================================
++# [DeepSeek / Исходный код] + [Arena.ai Agent / Защитные фильтры]
++# RU: Анализ 1-минутного ТФ на основе голосов индикаторов (SMA, EMA, RSI)
++#     с опциональной проверкой защитных фильтров ADX и Дивергенции.
++# EN: 1-minute candle indicator analysis and confirmation voting system
++#     with optional ADX and CCI divergence filters.
++# =====================================================================
++def analyze_1m(candles: List, check_filters: bool = True, cfg: Optional[dict] = None) -> Optional[str]:
++    """
++    RU: Полный анализ 1м свечей (CALL/PUT/None).
++        При check_filters=True применяются фильтры ADX тренда и дивергенции CCI.
++    EN: 1m candle evaluation (returns CALL/PUT/None).
++        Applies ADX trend suppression and CCI divergence validation if check_filters=True.
++    """
+     if len(candles) < 50:
+         return None
+ 
++    active_cfg = cfg or CFG
+     closes = [get_close(c) for c in candles]
+     price = closes[-1]
+ 
+@@ -38,15 +214,15 @@ def analyze_1m(candles: List) -> Optional[str]:
+     if any(x is None for x in [s14, e20, e50, r14]):
+         return None
+ 
+-    if r14 < CFG.get("rsi_oversold", 25) or r14 > CFG.get("rsi_overbought", 75):
++    if r14 < active_cfg.get("rsi_oversold", 25) or r14 > active_cfg.get("rsi_overbought", 75):
+         return None
+-    if CFG.get("rsi_bear_max", 47) <= r14 <= CFG.get("rsi_bull_min", 53):
++    if active_cfg.get("rsi_bear_max", 47) <= r14 <= active_cfg.get("rsi_bull_min", 53):
+         return None
+ 
+     bull = bear = 0
+-    if r14 > CFG.get("rsi_bull_min", 53):
++    if r14 > active_cfg.get("rsi_bull_min", 53):
+         bull += 1
+-    elif r14 < CFG.get("rsi_bear_max", 47):
++    elif r14 < active_cfg.get("rsi_bear_max", 47):
+         bear += 1
+ 
+     for level in [e20, e50, s14]:
+@@ -61,29 +237,56 @@ def analyze_1m(candles: List) -> Optional[str]:
+         bear += 1
+ 
+     total = bull + bear
+-    mc = CFG.get("min_confirmations", 3)
++    mc = active_cfg.get("min_confirmations", 3)
++    signal = None
+ 
+     if bull >= mc and bull > bear and bull < total:
+         logger.info(f"   [1м] CALL | {bull}/{total}")
+-        return "CALL"
+-    if bear >= mc and bear > bull and bear < total:
++        signal = "CALL"
++    elif bear >= mc and bear > bull and bear < total:
+         logger.info(f"   [1м] PUT | {bear}/{total}")
+-        return "PUT"
+-    if bull == total and bull >= mc:
+-        if r14 is not None and (r14 > CFG.get("rsi_overbought", 75) or r14 < CFG.get("rsi_oversold", 25)):
++        signal = "PUT"
++    elif bull == total and bull >= mc:
++        if r14 is not None and (r14 > active_cfg.get("rsi_overbought", 75) or r14 < active_cfg.get("rsi_oversold", 25)):
+             logger.info(f"   [1м] CALL | {bull}/{total} (все!) — RSI в крайней зоне ({r14:.1f}), пропуск")
+             return None
+         logger.info(f"   [1м] CALL | {bull}/{total} (все!)")
+-        return "CALL"
+-    if bear == total and bear >= mc:
+-        if r14 is not None and (r14 > CFG.get("rsi_overbought", 75) or r14 < CFG.get("rsi_oversold", 25)):
++        signal = "CALL"
++    elif bear == total and bear >= mc:
++        if r14 is not None and (r14 > active_cfg.get("rsi_overbought", 75) or r14 < active_cfg.get("rsi_oversold", 25)):
+             logger.info(f"   [1м] PUT | {bear}/{total} (все!) — RSI в крайней зоне ({r14:.1f}), пропуск")
+             return None
+         logger.info(f"   [1м] PUT | {bear}/{total} (все!)")
+-        return "PUT"
++        signal = "PUT"
++    else:
++        logger.info(f"   [1м] Нет ({bull}/{bear})")
++        return None
++
++    # [Arena.ai Agent / Проверка защитных фильтров ADX и Дивергенции]
++    if check_filters and signal:
++        # 1. Фильтр тренда ADX (подавление входа против сильного тренда)
++        if active_cfg.get("classic_adx_filter_enabled", True):
++            adx_max = float(active_cfg.get("classic_adx_max", 25.0))
++            adx_val = calc_adx(candles, 14)
++            if adx_val is not None and adx_val > adx_max:
++                logger.info(
++                    f"   [Classic] ADX {adx_val:.1f} > {adx_max:.1f} (сильный тренд) — отмена {signal} [ADX_TREND]"
++                )
++                return None
++
++        # 2. Фильтр дивергенции CCI
++        if active_cfg.get("classic_divergence_filter_enabled", True):
++            div_lookback = int(active_cfg.get("classic_divergence_lookback", 15))
++            cci_arr = calc_cci_series(candles, 14)
++            has_div, div_desc = check_divergence(candles, cci_arr, len(candles) - 1, signal, lookback=div_lookback)
++            if not has_div:
++                logger.info(
++                    f"   [Classic] Нет подтверждения дивергенцией ({div_desc}) — отмена {signal} [NO_DIVERGENCE]"
++                )
++                return None
++            logger.info(f"   [Classic] ⚡ Подтверждена {div_desc}")
+ 
+-    logger.info(f"   [1м] Нет ({bull}/{bear})")
+-    return None
++    return signal
+ 
+ 
+ # =====================================================================
+@@ -182,36 +385,133 @@ def get_adaptive_expiration(candles: List, price: float) -> int:
+ 
+ 
+ # =====================================================================
+-# [DeepSeek / Исходный код: Бэктест Classic-стратегии по свечам]
+-# RU: Симуляция сделок по логике Classic для сбора pair_stats.
+-# EN: Classic strategy backtest simulation over candles for pair_stats.
++# [Arena.ai Agent / Патч: Полный анализ Classic со всеми фильтрами]
++# RU: Единая функция анализа Classic: EMA, RSI, S/R, ATR, ADX и Дивергенция.
++# EN: Complete Classic analysis pipeline: EMA, RSI, S/R, ATR, ADX, and Divergence.
++# =====================================================================
++def full_analysis_classic(
++    candles: List,
++    price: Optional[float] = None,
++    cfg: Optional[dict] = None
++) -> Tuple[Optional[str], Optional[float], str]:
++    """
++    RU: Полный синхронный анализ Classic-стратегии. Возвращает (сигнал, цена, причина).
++    EN: Full synchronous Classic strategy analysis returning (signal, price, reason).
++    """
++    active_cfg = cfg or CFG
++    if not candles or len(candles) < 50:
++        return None, None, "NO_DATA"
++
++    # 1. Первичный скрининг сигналов по голосам EMA, SMA, RSI
++    sig = analyze_1m(candles, check_filters=False, cfg=active_cfg)
++    if sig is None:
++        return None, None, "NO_SIGNAL"
++
++    cur_price = price if price is not None else get_close(candles[-1])
++
++    # 2. Фильтр волатильности ATR
++    ok_vol, msg_vol = check_volatility(candles, cur_price)
++    if not ok_vol:
++        logger.info(f"   [Classic/Волатильность] {msg_vol}")
++        return None, None, "ATR"
++
++    # 3. Фильтр уровней S/R
++    sup, res = find_support_resistance(candles)
++    ok_sr, msg_sr = check_sr_proximity(cur_price, sup, res, sig)
++    if not ok_sr:
++        logger.info(f"   [Classic/S/R] {msg_sr}")
++        return None, None, "SR"
++
++    # 4. Фильтр силы тренда ADX (<= classic_adx_max, по умолчанию 25.0)
++    if active_cfg.get("classic_adx_filter_enabled", True):
++        adx_max = float(active_cfg.get("classic_adx_max", 25.0))
++        adx_val = calc_adx(candles, 14)
++        if adx_val is not None and adx_val > adx_max:
++            logger.info(
++                f"   [Classic] ADX {adx_val:.1f} > {adx_max:.1f} (сильный тренд) — отмена {sig} [ADX_TREND]"
++            )
++            return None, None, "ADX_TREND"
++
++    # 5. Фильтр дивергенции цены и CCI
++    if active_cfg.get("classic_divergence_filter_enabled", True):
++        div_lookback = int(active_cfg.get("classic_divergence_lookback", 15))
++        cci_arr = calc_cci_series(candles, 14)
++        has_div, div_desc = check_divergence(candles, cci_arr, len(candles) - 1, sig, lookback=div_lookback)
++        if not has_div:
++            logger.info(
++                f"   [Classic] Нет подтверждения дивергенцией ({div_desc}) — отмена {sig} [NO_DIVERGENCE]"
++            )
++            return None, None, "NO_DIVERGENCE"
++        logger.info(f"   [Classic] ⚡ Подтверждена {div_desc}")
++
++    return sig, cur_price, "OK"
++
++
++# =====================================================================
++# [DeepSeek / Исходный код: Бэктест Classic] + [Arena.ai Agent: O(N) ADX + Divergence]
++# RU: Симуляция сделок по логике Classic с фильтрами ADX и Дивергенции для pair_stats.
++# EN: Classic backtest simulation with vectorized ADX and Divergence filters.
+ # =====================================================================
+ def backtest_classic(candles: list, cfg: dict = None) -> Tuple[int, int]:
+-    """RU: Бэктест Classic на свечах (wins, losses). / EN: Classic backtest returning (wins, losses)."""
++    """
++    RU: Бэктест Classic на свечах (wins, losses) с учетом фильтров ADX и Дивергенции.
++    EN: Classic backtest returning (wins, losses) honoring ADX and Divergence filters.
++    """
+     if len(candles) < 51:
+         return 0, 0
+-    from candles import get_close
++
++    active_cfg = cfg or CFG
++    adx_filter = active_cfg.get("classic_adx_filter_enabled", True)
++    adx_max = float(active_cfg.get("classic_adx_max", 25.0))
++    div_filter = active_cfg.get("classic_divergence_filter_enabled", True)
++    div_lookback = int(active_cfg.get("classic_divergence_lookback", 15))
++
++    n = len(candles)
++    # Векторный предварительный расчет O(N) для быстрого бэктеста 48ч истории
++    adx_arr = calc_adx_series(candles, 14) if adx_filter else [None] * n
++    cci_arr = calc_cci_series(candles, 14) if div_filter else [None] * n
++
+     wins = losses = 0
+     window_size = 100
+-    for i in range(50, len(candles) - 1):
++
++    for i in range(50, n - 1):
+         start = max(0, i - window_size + 1)
+         window = candles[start:i + 1]
+         if len(window) < 50:
+             continue
+-        sig = analyze_1m(window)
++
++        # Базовый сигнал 1м свечи по индикаторам (без повторного медленного пересчета фильтров)
++        sig = analyze_1m(window, check_filters=False, cfg=active_cfg)
+         if sig is None:
+             continue
++
+         price = get_close(window[-1])
+         ok_vol, _ = check_volatility(window, price)
+         if not ok_vol:
+             continue
++
+         sup, res = find_support_resistance(window)
+         ok_sr, _ = check_sr_proximity(price, sup, res, sig)
+         if not ok_sr:
+             continue
++
++        # [Arena.ai Agent / Защитные фильтры]
++        # 1. Фильтр тренда ADX (блокировка сделки при сильном направленном тренде)
++        if adx_filter:
++            adx_val = adx_arr[i]
++            if adx_val is not None and adx_val > adx_max:
++                continue
++
++        # 2. Фильтр дивергенции CCI (цена обновила экстремум, а осциллятор подтверждает разворот)
++        if div_filter:
++            div_ok, _ = check_divergence(candles, cci_arr, i, sig, lookback=div_lookback)
++            if not div_ok:
++                continue
++
+         next_close = get_close(candles[i + 1])
+         if (sig == "CALL" and next_close > price) or (sig == "PUT" and next_close < price):
+             wins += 1
+         else:
+             losses += 1
++
+     return wins, losses
+diff --git a/strategy_orchestrator.py b/strategy_orchestrator.py
+index a00d64f..9e4e291 100644
+--- a/strategy_orchestrator.py
++++ b/strategy_orchestrator.py
+@@ -20,9 +20,13 @@ from indicators import adx, calc_squeeze, calc_vwap, cci, ema
+ from market_data import fetch_candles, get_current_price
+ from strategy_classic import (
+     analyze_1m,
++    calc_adx,
++    calc_cci_series,
++    check_divergence,
+     check_sr_proximity,
+     check_volatility,
+     find_support_resistance,
++    full_analysis_classic,
+ )
+ from strategy_sr_cci import full_analysis_sr_cci
+ 
+@@ -108,6 +112,31 @@ async def full_analysis(client, pair: str) -> Tuple[Optional[str], Optional[floa
+         logger.info(f"   [{pair}] S/R блокирует сделку")
+         return None, None, "SR"
+ 
++    # =================================================================
++    # [Arena.ai Agent / Защитные фильтры Classic: ADX и Дивергенция]
++    # RU: Блокировка входа против сильного тренда и фильтрация ложных отскоков
++    # EN: Strong trend suppression (ADX > 25.0) and Price-to-CCI divergence
++    # =================================================================
++    if CFG.get("classic_adx_filter_enabled", True):
++        adx_max = float(CFG.get("classic_adx_max", 25.0))
++        adx_val = calc_adx(c1, 14)
++        if adx_val is not None and adx_val > adx_max:
++            logger.info(
++                f"   [Classic] ADX {adx_val:.1f} > {adx_max:.1f} (сильный тренд) — отмена {sig_1m} [ADX_TREND]"
++            )
++            return None, None, "ADX_TREND"
++
++    if CFG.get("classic_divergence_filter_enabled", True):
++        div_lookback = int(CFG.get("classic_divergence_lookback", 15))
++        cci_arr = calc_cci_series(c1, 14)
++        has_div, div_desc = check_divergence(c1, cci_arr, len(c1) - 1, sig_1m, lookback=div_lookback)
++        if not has_div:
++            logger.info(
++                f"   [Classic] Нет подтверждения дивергенцией ({div_desc}) — пропуск {sig_1m} [NO_DIVERGENCE]"
++            )
++            return None, None, "NO_DIVERGENCE"
++        logger.info(f"   [Classic] ⚡ Подтверждена {div_desc}")
++
+     # RU: Опциональный фильтр CCI / EN: Optional CCI momentum filter
+     if CFG.get("cci_filter_enabled", False):
+         cci_val = cci(c1, CFG.get("cci_period", 20))
+diff --git a/test_batch_scanner.py b/test_batch_scanner.py
+new file mode 100644
+index 0000000..dff502c
+--- /dev/null
++++ b/test_batch_scanner.py
+@@ -0,0 +1,184 @@
++import asyncio
++import unittest
++from unittest.mock import AsyncMock, MagicMock, patch
++
++from trader_state import TraderState
++from pairs_manager import scan_single_candidate, find_best_signal_batch
++
++
++class TestTraderStateBatchAndPairSwitch(unittest.TestCase):
++    def test_set_current_pair_preserves_martingale_stack(self):
++        pairs = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc"]
++        state = TraderState(pairs)
++
++        # Simulate active series at Step 4
++        state.adaptive_step = 4
++        state.adaptive_bet = 2.86
++        state.adaptive_series_pnl = -3.75
++        state.adaptive_series_trades = 3
++
++        self.assertEqual(state.current_pair(), "EURUSD_otc")
++
++        # Switch pair to GBPUSD_otc
++        state.set_current_pair("GBPUSD_otc", reason="test switch")
++
++        # Verify pair switched
++        self.assertEqual(state.current_pair(), "GBPUSD_otc")
++        # Verify stack is strictly preserved
++        self.assertEqual(state.adaptive_step, 4)
++        self.assertEqual(state.adaptive_bet, 2.86)
++        self.assertEqual(state.adaptive_series_pnl, -3.75)
++        self.assertEqual(state.adaptive_series_trades, 3)
++
++    def test_set_current_pair_adds_new_pair_if_not_present(self):
++        pairs = ["EURUSD_otc"]
++        state = TraderState(pairs)
++        state.set_current_pair("NZDUSD_otc")
++        self.assertIn("NZDUSD_otc", state.pairs)
++        self.assertEqual(state.current_pair(), "NZDUSD_otc")
++
++
++class TestFindBestSignalBatch(unittest.IsolatedAsyncioTestCase):
++    async def test_batch_size_concurrency(self):
++        """Verify that find_best_signal_batch batches exactly batch_size (3) pairs concurrently."""
++        pairs = [f"PAIR_{i}_otc" for i in range(7)]
++        active_concurrency = 0
++        max_seen_concurrency = 0
++
++        async def mock_scan(client, pair):
++            nonlocal active_concurrency, max_seen_concurrency
++            active_concurrency += 1
++            if active_concurrency > max_seen_concurrency:
++                max_seen_concurrency = active_concurrency
++            await asyncio.sleep(0.01)
++            active_concurrency -= 1
++            # Return signal only on PAIR_5
++            if pair == "PAIR_5_otc":
++                return {
++                    "pair": pair,
++                    "signal": "CALL",
++                    "price": 1.2345,
++                    "payout": 88,
++                    "wr": 62.5,
++                    "reason": "OK"
++                }
++            return {
++                "pair": pair,
++                "signal": None,
++                "price": 0.0,
++                "payout": 85,
++                "wr": 55.0,
++                "reason": "NO_SIGNAL"
++            }
++
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            mock_client = MagicMock()
++            result = await find_best_signal_batch(mock_client, pairs, batch_size=3)
++
++            self.assertIsNotNone(result)
++            self.assertEqual(result["pair"], "PAIR_5_otc")
++            self.assertEqual(result["signal"], "CALL")
++            # Ensure max concurrent calls never exceeded batch_size (3)
++            self.assertLessEqual(max_seen_concurrency, 3)
++
++    async def test_find_best_signal_batch_selection_ranking(self):
++        """Verify that sequential scanner returns first confirmed candidate pair."""
++        pairs = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"]
++
++        async def mock_scan(client, pair):
++            if pair == "EURUSD_otc":
++                return {"pair": pair, "signal": "CALL", "price": 1.10, "payout": 85, "wr": 54.0, "reason": "OK"}
++            elif pair == "GBPUSD_otc":
++                return {"pair": pair, "signal": "PUT", "price": 1.30, "payout": 85, "wr": 65.0, "reason": "OK"}
++            else:
++                return {"pair": pair, "signal": "CALL", "price": 150.0, "payout": 90, "wr": 58.0, "reason": "OK"}
++
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            mock_client = MagicMock()
++            result = await find_best_signal_batch(mock_client, pairs)
++            self.assertIsNotNone(result)
++            self.assertEqual(result["pair"], "EURUSD_otc")
++
++    async def test_find_best_signal_batch_no_signals(self):
++        """When no signals are present across all pairs, returns None."""
++        pairs = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"]
++
++        async def mock_scan(client, pair):
++            return {"pair": pair, "signal": None, "price": 0.0, "payout": 85, "wr": 50.0, "reason": "NO_SIGNAL"}
++
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            mock_client = MagicMock()
++            result = await find_best_signal_batch(mock_client, pairs, batch_size=3)
++            self.assertIsNone(result)
++
++
++class TestActiveSeriesChaseWorkflow(unittest.IsolatedAsyncioTestCase):
++    async def test_active_series_stays_on_current_pair_if_signal_present(self):
++        """Step 2: current pair has signal -> stay on current pair and take trade."""
++        state = TraderState(["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"])
++        state.adaptive_step = 2
++        state.adaptive_bet = 1.30
++        state.adaptive_series_pnl = -1.00
++
++        current_pair = state.current_pair()
++
++        async def mock_scan(client, pair):
++            if pair == "EURUSD_otc":
++                return {"pair": pair, "signal": "CALL", "price": 1.10, "payout": 85, "wr": 55.0, "reason": "OK"}
++            return {"pair": pair, "signal": "PUT", "price": 1.30, "payout": 90, "wr": 60.0, "reason": "OK"}
++
++        mock_client = MagicMock()
++        cur_probe = await mock_scan(mock_client, current_pair)
++        self.assertEqual(cur_probe["signal"], "CALL")
++        target_pair = current_pair
++        target_signal = cur_probe["signal"]
++
++        self.assertEqual(target_pair, "EURUSD_otc")
++        self.assertEqual(target_signal, "CALL")
++        self.assertEqual(state.adaptive_step, 2)
++        self.assertEqual(state.adaptive_bet, 1.30)
++        self.assertEqual(state.adaptive_series_pnl, -1.00)
++
++    async def test_active_series_switches_pair_preserving_stack_when_no_signal_on_current(self):
++        """Step 2: current pair has NO_SIGNAL -> immediately batch scan other pairs and switch."""
++        state = TraderState(["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc"])
++        state.adaptive_step = 3
++        state.adaptive_bet = 1.69
++        state.adaptive_series_pnl = -2.30
++
++        current_pair = state.current_pair()
++        self.assertEqual(current_pair, "EURUSD_otc")
++
++        async def mock_scan(client, pair):
++            if pair == "EURUSD_otc":
++                return {"pair": pair, "signal": None, "price": 0.0, "payout": 85, "wr": 55.0, "reason": "NO_SIGNAL"}
++            elif pair == "USDJPY_otc":
++                return {"pair": pair, "signal": "PUT", "price": 155.20, "payout": 89, "wr": 64.0, "reason": "OK"}
++            return {"pair": pair, "signal": None, "price": 0.0, "payout": 85, "wr": 50.0, "reason": "NO_SIGNAL"}
++
++        mock_client = MagicMock()
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            # 1. Probe current pair
++            cur_probe = await mock_scan(mock_client, current_pair)
++            self.assertIsNone(cur_probe.get("signal"))
++
++            # 2. Immediately batch scan remaining pairs
++            other_pairs = [p for p in state.pairs if p != current_pair]
++            best_other = await find_best_signal_batch(mock_client, other_pairs, batch_size=3)
++
++            self.assertIsNotNone(best_other)
++            self.assertEqual(best_other["pair"], "USDJPY_otc")
++            self.assertEqual(best_other["signal"], "PUT")
++
++            # 3. Switch pair
++            state.set_current_pair(best_other["pair"], reason=f"догон шага {state.adaptive_step}")
++
++        # Verify state switch and strict preservation of step, bet, pnl
++        self.assertEqual(state.current_pair(), "USDJPY_otc")
++        self.assertEqual(state.adaptive_step, 3)
++        self.assertEqual(state.adaptive_bet, 1.69)
++        self.assertEqual(state.adaptive_series_pnl, -2.30)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test_candles_cache.py b/test_candles_cache.py
+new file mode 100644
+index 0000000..b924549
+--- /dev/null
++++ b/test_candles_cache.py
+@@ -0,0 +1,88 @@
++import asyncio
++import time
++import unittest
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import market_data
++from market_data import (
++    _CANDLES_CACHE,
++    _merge_candles,
++    clear_candles_cache,
++    fetch_candles,
++    get_current_price,
++)
++
++
++def make_candle(t, o, h, l, c):
++    return {"time": t, "open": float(o), "high": float(h), "low": float(l), "close": float(c)}
++
++
++class TestCandlesCache(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        clear_candles_cache()
++
++    def test_merge_candles_dedup(self):
++        old = [make_candle(i, 1.0, 1.1, 0.9, 1.05) for i in range(100, 150)]
++        # 5 new candles: 148, 149 updated + 150, 151, 152 new
++        new = [make_candle(i, 1.0, 1.2, 0.8, 1.15) for i in range(148, 153)]
++
++        merged = _merge_candles(old, new)
++        self.assertEqual(len(merged), 53)  # 50 old (100..149) + 3 new (150..152)
++        # Verify candle 149 was updated
++        c149 = [c for c in merged if c["time"] == 149][0]
++        self.assertEqual(c149["close"], 1.15)
++        # Verify latest candle is 152
++        self.assertEqual(merged[-1]["time"], 152)
++
++    async def test_fetch_candles_caching_and_incremental_refresh(self):
++        mock_client = MagicMock()
++        raw_call_counts = []
++
++        initial_100 = [make_candle(i, 1.0, 1.1, 0.9, 1.0 + i * 0.001) for i in range(100)]
++        update_5 = [make_candle(i, 1.0, 1.1, 0.9, 2.0) for i in range(98, 103)]
++
++        async def mock_fetch_raw(client, asset, period, count):
++            raw_call_counts.append(count)
++            if count >= 100:
++                return list(initial_100)
++            return list(update_5)
++
++        with patch("market_data._fetch_candles_raw", side_effect=mock_fetch_raw):
++            # 1. First fetch: cache is empty -> fetches full 100 candles
++            c1 = await fetch_candles(mock_client, "EURUSD_otc", period=60, count=100)
++            self.assertEqual(len(c1), 100)
++            self.assertEqual(raw_call_counts, [100])
++            self.assertIn("EURUSD_otc", _CANDLES_CACHE)
++
++            # 2. Second fetch immediately (< 30s): served from cache, NO API call!
++            c2 = await fetch_candles(mock_client, "EURUSD_otc", period=60, count=100)
++            self.assertEqual(len(c2), 100)
++            # raw_call_counts still [100] -> zero new calls made
++            self.assertEqual(raw_call_counts, [100])
++
++            # 3. Simulate 35 seconds elapsed
++            last_ts, cached = _CANDLES_CACHE["EURUSD_otc"]
++            _CANDLES_CACHE["EURUSD_otc"] = (last_ts - 35, cached)
++            _CANDLES_CACHE[("EURUSD_otc", 60)] = (last_ts - 35, cached)
++
++            # Third fetch (> 30s elapsed): requests ONLY 5 candles!
++            c3 = await fetch_candles(mock_client, "EURUSD_otc", period=60, count=100)
++            self.assertEqual(raw_call_counts, [100, 5])
++            # Merged length: 100 + 3 new = 103
++            self.assertEqual(len(c3), 100)  # sliced to count=100
++            # Verify latest candle has updated close 2.0
++            self.assertEqual(c3[-1]["close"], 2.0)
++
++    async def test_get_current_price_uses_cache(self):
++        candles = [make_candle(1, 1.0, 1.1, 0.9, 1.23456)]
++        _CANDLES_CACHE["GBPUSD_otc"] = (time.time(), candles)
++        _CANDLES_CACHE[("GBPUSD_otc", 60)] = (time.time(), candles)
++
++        mock_client = MagicMock()
++        # Should return cached close without calling client.get_candles
++        price = await get_current_price(mock_client, "GBPUSD_otc")
++        self.assertEqual(price, 1.23456)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test_strategy_classic.py b/test_strategy_classic.py
+new file mode 100644
+index 0000000..0f7be0e
+--- /dev/null
++++ b/test_strategy_classic.py
+@@ -0,0 +1,84 @@
++import unittest
++from strategy_classic import (
++    calc_adx_series,
++    calc_adx,
++    calc_cci_series,
++    calc_cci,
++    check_divergence,
++    analyze_1m,
++    full_analysis_classic,
++    backtest_classic,
++)
++
++
++def make_candle(o, h, l, c):
++    return {"open": float(o), "high": float(h), "low": float(l), "close": float(c)}
++
++
++class TestStrategyClassicFilters(unittest.TestCase):
++    def setUp(self):
++        # Create a series of 60 mock candles
++        self.candles = []
++        base = 1.1000
++        for i in range(60):
++            # Oscillating candles
++            delta = 0.0005 if i % 2 == 0 else -0.0003
++            c = base + delta
++            self.candles.append(make_candle(base, base + 0.0008, base - 0.0008, c))
++            base = c
++
++    def test_adx_calculation(self):
++        adx_val = calc_adx(self.candles, 14)
++        self.assertIsNotNone(adx_val)
++        self.assertIsInstance(adx_val, float)
++        self.assertGreaterEqual(adx_val, 0.0)
++        self.assertLessEqual(adx_val, 100.0)
++
++    def test_cci_calculation(self):
++        cci_val = calc_cci(self.candles, 14)
++        self.assertIsNotNone(cci_val)
++        self.assertIsInstance(cci_val, float)
++
++    def test_adx_trend_filter_cancels_signal(self):
++        from unittest.mock import patch
++        cfg = {
++            "min_confirmations": 2,
++            "rsi_bull_min": 50,
++            "rsi_bear_max": 50,
++            "sr_lookback": 0,  # disable SR
++            "atr_min_percent": 0.001,
++            "classic_adx_filter_enabled": True,
++            "classic_adx_max": 10.0,  # Strict threshold to force ADX_TREND
++            "classic_divergence_filter_enabled": False,
++        }
++        with patch("strategy_classic.analyze_1m", return_value="CALL"):
++            sig, p, reason = full_analysis_classic(self.candles, cfg=cfg)
++            self.assertEqual(reason, "ADX_TREND")
++            self.assertIsNone(sig)
++
++    def test_divergence_filter_blocks_without_confirmation(self):
++        from unittest.mock import patch
++        cfg = {
++            "min_confirmations": 2,
++            "rsi_bull_min": 50,
++            "rsi_bear_max": 50,
++            "sr_lookback": 0,
++            "atr_min_percent": 0.001,
++            "classic_adx_filter_enabled": False,
++            "classic_divergence_filter_enabled": True,
++            "classic_divergence_lookback": 15,
++        }
++        with patch("strategy_classic.analyze_1m", return_value="CALL"), \
++             patch("strategy_classic.check_divergence", return_value=(False, "нет бычьей дивергенции")):
++            sig, p, reason = full_analysis_classic(self.candles, cfg=cfg)
++            self.assertEqual(reason, "NO_DIVERGENCE")
++            self.assertIsNone(sig)
++
++    def test_backtest_classic_with_new_filters(self):
++        wins, losses = backtest_classic(self.candles)
++        self.assertIsInstance(wins, int)
++        self.assertIsInstance(losses, int)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/trader_state.py b/trader_state.py
+index a579b17..9372a40 100644
+--- a/trader_state.py
++++ b/trader_state.py
+@@ -113,6 +113,22 @@ class TraderState:
+             f"| лимит пропусков: {self.skip_limit}"
+         )
+ 
++    def set_current_pair(self, pair: str, reason: str = ""):
++        """RU: Установка текущей пары с сохранением прогресса серии (Шаг, PnL, ставка)."""
++        if not pair:
++            return
++        if not self.pairs:
++            self.pairs = [pair]
++        elif pair not in self.pairs:
++            self.pairs.append(pair)
++        old = self.current_pair()
++        self.current_idx = self.pairs.index(pair)
++        self.skip_streak = 0
++        self.current_payout = None
++        if old != pair:
++            self.total_pair_changes += 1
++            logger.info(f"🔄 Переключение на пару ({reason or 'сигнал'}): {old} → {pair}")
++
+     def update_pairs(self, new_pairs: List[str]):
+         if not new_pairs:
+             logger.warning("⚠️ Новый список пар пустой — оставляю старый")

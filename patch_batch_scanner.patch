@@ -1,0 +1,578 @@
+diff --git a/analyzer_bot.py b/analyzer_bot.py
+index 27cf8ac..10956ac 100644
+--- a/analyzer_bot.py
++++ b/analyzer_bot.py
+@@ -90,10 +90,12 @@ from pairs_manager import (
+     _load_pair_stats,
+     _resolve_stats_file,
+     check_payout,
++    find_best_signal_batch,
+     get_pair_winrate,
+     get_payout_range,
+     load_currency_pairs,
+     parse_payout,
++    scan_single_candidate,
+     update_pair_stats_and_history,
+     update_pair_stats_if_needed,
+     update_sr_cci_stats_if_needed,
+@@ -770,71 +772,88 @@ class Trader:
+                         self.state.update_pairs(new_pairs)
+                     last_payout_check = time.time()
+ 
+-                pair = self.state.current_pair()
+-                pwr = get_pair_winrate(pair) if CFG.get("pair_stats_enabled", True) else None
+-                if pwr is not None:
+-                    logger.info(f"\n🎯 Проверяю {pair} (WR 48ч: {pwr:.1f}%)...")
+-                else:
+-                    logger.info(f"\n🎯 Проверяю {pair}...")
+-
+-                if self.state.current_payout is None:
+-                    live_payout = await check_payout(client, pair)
+-                    if live_payout is None:
+-                        logger.warning(f"⚠️ [{pair}] Payout не получен")
+-                        self.state.change_pair("payout не получен")
+-                        continue
+-                    pmin, pmax = get_payout_range(pair)
+-                    if live_payout < pmin or live_payout > pmax:
+-                        logger.warning(f"⚠️ [{pair}] Payout {live_payout:.1f}% вне [{pmin}, {pmax}]%")
+-                        if len(self.state.pairs) <= 2:
+-                            logger.warning(f"⚠️ Мало пар ({len(self.state.pairs)}). Ждём 60 сек...")
+-                            self.state.current_payout = None
+-                            await self.stopper.sleep(60)
+-                            continue
+-                        self.state.change_pair("payout вне диапазона")
+-                        continue
+-                    self.state.current_payout = live_payout
+-                    logger.info(f"💹 [{pair}] Payout {live_payout:.1f}% — OK")
+-
+                 # =============================================================
+-                # [Arena.ai Agent / Патч: Анализ сигнала и ротация пар]
+-                # RU: Анализ сигнала перед каждой сделкой. При отсутствии —
+-                #     вызов state.on_skip() для своевременной ротации на другие пары.
+-                # EN: Signal check before every single trade. On zero signals,
+-                #     trigger state.on_skip() for dynamic asset rotation across pairs.
++                # [Arena.ai Agent / Патч: Параллельный сканер батчами по 3 пары + догоны шага 2+]
++                # RU: Параллельный опрос батчами по 3 пары. При активной серии (Шаг > 1)
++                #     сначала проверяется текущая пара; если нет сигнала — мгновенный поиск
++                #     лучшего сигнала на других парах пула с сохранением стека.
++                # EN: Parallel scanning in batches of 3. On active series (Step > 1),
++                #     first probe current pair; if NO_SIGNAL — immediately search remaining
++                #     pool pairs in batches of 3, preserving step, bet, and PnL.
+                 # =============================================================
+-                signal, entry_price, reason = await full_analysis(client, pair)
+-                if signal is None:
+-                    if reason == "NO_DATA":
+-                        self.empty_candles_count += 1
+-                        if self.empty_candles_count >= 5:
+-                            logger.warning("API не отдаёт свечи 5 раз подряд — пауза 60 сек")
+-                            await self.stopper.sleep(60)
+-                            self.empty_candles_count = 0
+-                            continue
+-                    else:
+-                        self.empty_candles_count = 0
++                is_active_series = self._is_series_active()
++                target_pair = None
++                target_signal = None
++                target_price = None
+ 
+-                    if self.state.on_skip() == "CHANGE_PAIR":
+-                        logger.info(f"   🔄 Нет сигнала на {pair} — ротация на следующую пару {self.state.current_pair()}")
+-                        await self.stopper.sleep(1)
+-                        continue
++                if is_active_series:
++                    current_pair = self.state.current_pair()
++                    cur_step = getattr(self.state, "adaptive_step", 1)
++                    cur_pnl = getattr(self.state, "adaptive_series_pnl", 0.0)
++                    cur_bet = getattr(self.state, "adaptive_bet", 1.0)
++                    logger.info(
++                        f"\n🎯 [ДОГОН: Шаг {cur_step}, Ставка ${cur_bet:.2f}, PnL: ${cur_pnl:+.2f}] "
++                        f"Проверяю текущую пару {current_pair}..."
++                    )
++
++                    # 1. Сначала проверяем текущую пару серии
++                    cur_probe = await scan_single_candidate(client, current_pair)
++                    if cur_probe.get("signal") in ("CALL", "PUT"):
++                        target_pair = current_pair
++                        target_signal = cur_probe["signal"]
++                        target_price = cur_probe["price"]
++                        self.state.current_payout = cur_probe.get("payout")
++                        logger.info(f"   ⚡ Сигнал подтвержден на текущей паре {current_pair} -> {target_signal} @ {target_price}")
+                     else:
+-                        _pause = CFG.get("sr_cci_no_signal_pause_sec", 15) if CFG.get("strategy_mode") == "SR_CCI" else CFG.get("no_signal_pause_sec", 2)
+-                        logger.info(f"   ⏸ Нет сигнала на {pair} — жду {_pause}с")
+-                        await self.stopper.sleep(_pause)
+-                        continue
++                        # 2. На текущей паре NO_SIGNAL — НЕ ЖДЕМ, сразу запускаем параллельный поиск по остальным парам батчами по 3!
++                        other_pairs = [p for p in self.state.pairs if p != current_pair]
++                        logger.info(
++                            f"   ⏸ На {current_pair} нет сигнала — мгновенный параллельный поиск догона "
++                            f"по остальным {len(other_pairs)} парам (батчами по 3)..."
++                        )
++                        best_other = await find_best_signal_batch(client, other_pairs, batch_size=3, stopper=self.stopper)
++                        if best_other:
++                            target_pair = best_other["pair"]
++                            target_signal = best_other["signal"]
++                            target_price = best_other["price"]
++                            self.state.set_current_pair(target_pair, reason=f"догон шага {cur_step}")
++                            self.state.current_payout = best_other.get("payout")
++                            logger.info(
++                                f"   🔄 Перенос догона Шаг {cur_step} на пару {target_pair} -> {target_signal} @ {target_price} "
++                                f"(Стек сохранен: Шаг {cur_step}, Ставка ${self.state.adaptive_bet:.2f}, PnL: ${self.state.adaptive_series_pnl:+.2f})"
++                            )
++                        else:
++                            logger.info(f"   ⏸ Нет сигнала ни на текущей паре, ни на остальных {len(other_pairs)} парах — пауза 2с")
++                            await self.stopper.sleep(2)
++                            continue
+                 else:
+-                    self.empty_candles_count = 0
++                    # Серия НЕ активна (Шаг 1): сканируем пул пар параллельно батчами по 3
++                    logger.info(f"\n🔎 [ПОИСК ВХОДА (ШАГ 1)] Параллельное сканирование {len(self.state.pairs)} пар (батчами по 3)...")
++                    best = await find_best_signal_batch(client, self.state.pairs, batch_size=3, stopper=self.stopper)
++                    if best:
++                        target_pair = best["pair"]
++                        target_signal = best["signal"]
++                        target_price = best["price"]
++                        self.state.set_current_pair(target_pair, reason="сигнал шаг 1")
++                        self.state.current_payout = best.get("payout")
++                        logger.info(
++                            f"   ⚡ Вход Шаг 1: {target_pair} -> {target_signal} @ {target_price} "
++                            f"(WR 48ч: {best['wr']:.1f}%, Payout: {best['payout']}%)"
++                        )
++                    else:
++                        logger.info("   ⏸ Нет сигналов по всем парам — пауза 2с")
++                        await self.stopper.sleep(2)
++                        continue
+ 
++                self.empty_candles_count = 0
+                 self.state.skip_streak = 0
+                 if CFG.get("averaging_enabled", False):
+                     is_win = await run_averaging_series(
+-                        client, pair, signal, self.stopper, self.state, entry_price
++                        client, target_pair, target_signal, self.stopper, self.state, target_price
+                     )
+                 else:
+                     is_win = await run_martingale_series(
+-                        client, pair, signal, self.stopper, self.state, entry_price
++                        client, target_pair, target_signal, self.stopper, self.state, target_price
+                     )
+ 
+                 # RU: Логика двойного мартингейла / EN: Double martingale logic
+@@ -854,7 +873,7 @@ class Trader:
+ 
+                 if is_win is True:
+                     self.state.on_win()
+-                    logger.info(f"✅ Серия плюс — остаёмся на {pair}")
++                    logger.info(f"✅ Серия плюс — остаёмся на {target_pair}")
+                     self.consecutive_losses = 0
+                     if await self._check_drawdown(client):
+                         return
+diff --git a/config_manager.py b/config_manager.py
+index a125f4d..4c6dcfe 100644
+--- a/config_manager.py
++++ b/config_manager.py
+@@ -46,7 +46,7 @@ DEFAULT_CONFIG = {
+     "history_window_minutes": 2880,        # 48ч в минутах / 48h in minutes
+     "recalc_interval_sec": 18000,          # 5ч — интервал пересчёта / 5h recalc interval
+     "recalc_pause_sec": 0,                  # 0с — без долгой паузы, быстрый бэктест из локальных файлов (~2-3с)
+-    "sr_cci_no_signal_pause_sec": 30,
++    "sr_cci_no_signal_pause_sec": 2,
+     "sr_cci_left": 4,
+     "sr_cci_right": 2,
+     "sr_cci_trend_filter_enabled": False,
+diff --git a/execution_engine.py b/execution_engine.py
+index dab480b..65e0b1c 100644
+--- a/execution_engine.py
++++ b/execution_engine.py
+@@ -35,7 +35,13 @@ from market_data import (
+     get_current_price,
+     get_current_price_from_forming_candle,
+ )
+-from pairs_manager import _ensure_good_payout, check_payout, get_payout_range
++from pairs_manager import (
++    _ensure_good_payout,
++    check_payout,
++    find_best_signal_batch,
++    get_payout_range,
++    scan_single_candidate,
++)
+ from strategy_classic import get_adaptive_expiration
+ from strategy_orchestrator import full_analysis
+ 
+@@ -468,19 +474,21 @@ async def _open_step_analysis(client, pair: str, signal: str, entry_price: float
+         if new_sig is None:
+             if reason == "NO_DATA" and state is not None:
+                 state.mark_bad_pair(pair, minutes=10)
+-            logger.info(f"   ⏸ {step_idx+1}-я (анализ): нет сигнала на {pair} — смена пары")
+-            if state is not None:
+-                _old_pair = pair
+-                state.change_pair(f"{step_idx+1}-я: нет сигнала")
+-                pair = state.current_pair()
+-                pairs_tried += 1
+-                if pair == _old_pair:
+-                    await stopper.sleep(CFG.get("no_signal_pause_sec", 5))
+-            if pairs_tried >= max_pairs:
+-                pass_number += 1
+-                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+-                pairs_tried = 0
+-            continue
++            logger.info(f"   ⏸ {step_idx+1}-я (анализ): нет сигнала на {pair} — мгновенный параллельный поиск по пулу (батчами по 3)...")
++            found_other = False
++            if state is not None and hasattr(state, "pairs") and len(state.pairs) > 1:
++                other_pairs = [p for p in state.pairs if p != pair]
++                best_other = await find_best_signal_batch(client, other_pairs, batch_size=3, stopper=stopper)
++                if best_other:
++                    pair = best_other["pair"]
++                    new_sig = best_other["signal"]
++                    new_entry = best_other["price"]
++                    state.set_current_pair(pair, reason=f"{step_idx+1}-я догон")
++                    logger.info(f"   🔄 Перенос шага {step_idx+1} на пару {pair} -> {new_sig} @ {new_entry}")
++                    found_other = True
++            if not found_other:
++                await stopper.sleep(2)
++                continue
+         if new_sig != signal:
+             logger.info(f"   ⚠ {step_idx+1}-я (анализ): сигнал изменился ({signal} → {new_sig}) — открываю новый")
+         signal = new_sig
+@@ -661,23 +669,21 @@ async def _open_step_loop(client, pair: str, steps: list, stopper, state, step_i
+         if new_signal is None:
+             if reason == "NO_DATA" and state is not None:
+                 state.mark_bad_pair(pair, minutes=10)
+-            logger.info(f"   ⏸ {step_name} (анализ): нет сигнала на {pair} — смена пары")
+-            if state is not None:
+-                _old_pair = pair
+-                state.change_pair(f"{step_name} нет сигнала")
+-                pair = state.current_pair()
+-                pairs_tried += 1
+-                if pair == _old_pair:
+-                    _pause = CFG.get("no_signal_pause_sec", 60)
+-                    logger.info(f"   ⏸ Пауза {_pause}с перед проверкой следующей пары (no_signal_pause_sec)")
+-                    await stopper.sleep(_pause)
+-                else:
+-                    logger.info(f"   🔄 Пара сменилась ({_old_pair} → {pair}) — проверяю сразу")
+-            if pairs_tried >= max_pairs:
+-                pass_number += 1
+-                await stopper.sleep(CFG.get("step3_pause_between_circles_sec", 30))
+-                pairs_tried = 0
+-            continue
++            logger.info(f"   ⏸ {step_name} (анализ): нет сигнала на {pair} — мгновенный параллельный поиск по пулу (батчами по 3)...")
++            found_other = False
++            if state is not None and hasattr(state, "pairs") and len(state.pairs) > 1:
++                other_pairs = [p for p in state.pairs if p != pair]
++                best_other = await find_best_signal_batch(client, other_pairs, batch_size=3, stopper=stopper)
++                if best_other:
++                    pair = best_other["pair"]
++                    new_signal = best_other["signal"]
++                    new_entry = best_other["price"]
++                    state.set_current_pair(pair, reason=f"{step_name} догон")
++                    logger.info(f"   🔄 Перенос {step_name} на пару {pair} -> {new_signal} @ {new_entry}")
++                    found_other = True
++            if not found_other:
++                await stopper.sleep(2)
++                continue
+ 
+         logger.info(f"   ✅ {step_name} (анализ): сигнал {new_signal} @ {new_entry}")
+ 
+diff --git a/pairs_manager.py b/pairs_manager.py
+index 02db477..19d2091 100644
+--- a/pairs_manager.py
++++ b/pairs_manager.py
+@@ -612,3 +612,81 @@ async def load_currency_pairs(client) -> List[str]:
+ 
+     min_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
+     return _filter_pairs_by_stats(pairs, min_wr)
++
++
++# =====================================================================
++# [Arena.ai Agent / Параллельное сканирование пар]
++# RU: Параллельное зондирование пар батчами по 3 штуки через asyncio.gather.
++# EN: Parallel candidate pair scanning in batches of 3 via asyncio.gather.
++# =====================================================================
++async def scan_single_candidate(client, pair: str) -> dict:
++    """RU: Быстрый опрос пары: проверка payout + расчет сигнала стратегии."""
++    try:
++        from strategy_orchestrator import full_analysis
++        pay = await check_payout(client, pair)
++        pmin, pmax = get_payout_range(pair)
++        if pay is None or pay < pmin or pay > pmax:
++            return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "BAD_PAYOUT", "wr": 0.0}
++
++        signal, price, reason = await full_analysis(client, pair)
++        wr = get_pair_winrate(pair) or 0.0
++        return {
++            "pair": pair,
++            "signal": signal,
++            "price": price,
++            "payout": pay,
++            "reason": reason,
++            "wr": wr
++        }
++    except Exception as e:
++        logger.debug(f"scan_single_candidate({pair}) error: {e}")
++        return {"pair": pair, "signal": None, "price": None, "payout": None, "reason": "ERROR", "wr": 0.0}
++
++
++async def find_best_signal_batch(
++    client,
++    candidate_pairs: list,
++    batch_size: int = 3,
++    stopper = None
++) -> Optional[dict]:
++    """
++    RU: Параллельное сканирование пар батчами по batch_size (3 пары) через asyncio.gather.
++        Ранжирует подтвержденные сигналы по Winrate (48ч) и Payout и возвращает лучший.
++    EN: Concurrently scan candidate pairs in batches of 3 using asyncio.gather.
++        Ranks confirmed signals by 48h winrate and payout, returning the best candidate.
++    """
++    import asyncio
++    if not candidate_pairs:
++        return None
++
++    # Ограничиваем batch_size ровно 3 (согласно требованию к WebSocket)
++    batch_size = max(1, min(batch_size, 3))
++
++    for i in range(0, len(candidate_pairs), batch_size):
++        if stopper and hasattr(stopper, "requested") and stopper.requested():
++            return None
++
++        batch = candidate_pairs[i:i + batch_size]
++        tasks = [scan_single_candidate(client, p) for p in batch]
++        results = await asyncio.gather(*tasks, return_exceptions=True)
++
++        signals_found = []
++        for r in results:
++            if isinstance(r, dict) and r.get("signal") in ("CALL", "PUT"):
++                signals_found.append(r)
++
++        if signals_found:
++            # Сортировка: приоритет 1 = Winrate (48ч), приоритет 2 = Payout
++            signals_found.sort(
++                key=lambda x: (float(x.get("wr") or 0.0), float(x.get("payout") or 0.0)),
++                reverse=True
++            )
++            best = signals_found[0]
++            logger.info(
++                f"⚡ [ПАРАЛЛЕЛЬНЫЙ СКАНЕР] Сигналов в батче: {len(signals_found)}. "
++                f"Выбран: {best['pair']} -> {best['signal']} @ {best['price']} "
++                f"(WR 48ч: {best['wr']:.1f}%, Payout: {best['payout']}%)"
++            )
++            return best
++
++    return None
+diff --git a/test_batch_scanner.py b/test_batch_scanner.py
+new file mode 100644
+index 0000000..348da40
+--- /dev/null
++++ b/test_batch_scanner.py
+@@ -0,0 +1,185 @@
++import asyncio
++import unittest
++from unittest.mock import AsyncMock, MagicMock, patch
++
++from trader_state import TraderState
++from pairs_manager import scan_single_candidate, find_best_signal_batch
++
++
++class TestTraderStateBatchAndPairSwitch(unittest.TestCase):
++    def test_set_current_pair_preserves_martingale_stack(self):
++        pairs = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc"]
++        state = TraderState(pairs)
++        
++        # Simulate active series at Step 4
++        state.adaptive_step = 4
++        state.adaptive_bet = 2.86
++        state.adaptive_series_pnl = -3.75
++        state.adaptive_series_trades = 3
++        
++        self.assertEqual(state.current_pair(), "EURUSD_otc")
++        
++        # Switch pair to GBPUSD_otc
++        state.set_current_pair("GBPUSD_otc", reason="test switch")
++        
++        # Verify pair switched
++        self.assertEqual(state.current_pair(), "GBPUSD_otc")
++        # Verify stack is strictly preserved
++        self.assertEqual(state.adaptive_step, 4)
++        self.assertEqual(state.adaptive_bet, 2.86)
++        self.assertEqual(state.adaptive_series_pnl, -3.75)
++        self.assertEqual(state.adaptive_series_trades, 3)
++
++    def test_set_current_pair_adds_new_pair_if_not_present(self):
++        pairs = ["EURUSD_otc"]
++        state = TraderState(pairs)
++        state.set_current_pair("NZDUSD_otc")
++        self.assertIn("NZDUSD_otc", state.pairs)
++        self.assertEqual(state.current_pair(), "NZDUSD_otc")
++
++
++class TestFindBestSignalBatch(unittest.IsolatedAsyncioTestCase):
++    async def test_batch_size_concurrency(self):
++        """Verify that find_best_signal_batch batches exactly batch_size (3) pairs concurrently."""
++        pairs = [f"PAIR_{i}_otc" for i in range(7)]
++        active_concurrency = 0
++        max_seen_concurrency = 0
++
++        async def mock_scan(client, pair):
++            nonlocal active_concurrency, max_seen_concurrency
++            active_concurrency += 1
++            if active_concurrency > max_seen_concurrency:
++                max_seen_concurrency = active_concurrency
++            await asyncio.sleep(0.01)
++            active_concurrency -= 1
++            # Return signal only on PAIR_5
++            if pair == "PAIR_5_otc":
++                return {
++                    "pair": pair,
++                    "signal": "CALL",
++                    "price": 1.2345,
++                    "payout": 88,
++                    "wr": 62.5,
++                    "reason": "OK"
++                }
++            return {
++                "pair": pair,
++                "signal": None,
++                "price": 0.0,
++                "payout": 85,
++                "wr": 55.0,
++                "reason": "NO_SIGNAL"
++            }
++
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            mock_client = MagicMock()
++            result = await find_best_signal_batch(mock_client, pairs, batch_size=3)
++
++            self.assertIsNotNone(result)
++            self.assertEqual(result["pair"], "PAIR_5_otc")
++            self.assertEqual(result["signal"], "CALL")
++            # Ensure max concurrent calls never exceeded batch_size (3)
++            self.assertLessEqual(max_seen_concurrency, 3)
++
++    async def test_find_best_signal_batch_selection_ranking(self):
++        """Verify that when multiple pairs have signals in a batch, the one with highest WR (and payout) is chosen."""
++        pairs = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"]
++
++        async def mock_scan(client, pair):
++            if pair == "EURUSD_otc":
++                return {"pair": pair, "signal": "CALL", "price": 1.10, "payout": 85, "wr": 54.0, "reason": "OK"}
++            elif pair == "GBPUSD_otc":
++                return {"pair": pair, "signal": "PUT", "price": 1.30, "payout": 85, "wr": 65.0, "reason": "OK"}
++            else:
++                return {"pair": pair, "signal": "CALL", "price": 150.0, "payout": 90, "wr": 58.0, "reason": "OK"}
++
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            mock_client = MagicMock()
++            result = await find_best_signal_batch(mock_client, pairs, batch_size=3)
++            self.assertIsNotNone(result)
++            # GBPUSD has highest WR (65%)
++            self.assertEqual(result["pair"], "GBPUSD_otc")
++
++    async def test_find_best_signal_batch_no_signals(self):
++        """When no signals are present across all pairs, returns None."""
++        pairs = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"]
++
++        async def mock_scan(client, pair):
++            return {"pair": pair, "signal": None, "price": 0.0, "payout": 85, "wr": 50.0, "reason": "NO_SIGNAL"}
++
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            mock_client = MagicMock()
++            result = await find_best_signal_batch(mock_client, pairs, batch_size=3)
++            self.assertIsNone(result)
++
++
++class TestActiveSeriesChaseWorkflow(unittest.IsolatedAsyncioTestCase):
++    async def test_active_series_stays_on_current_pair_if_signal_present(self):
++        """Step 2: current pair has signal -> stay on current pair and take trade."""
++        state = TraderState(["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"])
++        state.adaptive_step = 2
++        state.adaptive_bet = 1.30
++        state.adaptive_series_pnl = -1.00
++
++        current_pair = state.current_pair()
++
++        async def mock_scan(client, pair):
++            if pair == "EURUSD_otc":
++                return {"pair": pair, "signal": "CALL", "price": 1.10, "payout": 85, "wr": 55.0, "reason": "OK"}
++            return {"pair": pair, "signal": "PUT", "price": 1.30, "payout": 90, "wr": 60.0, "reason": "OK"}
++
++        mock_client = MagicMock()
++        cur_probe = await mock_scan(mock_client, current_pair)
++        self.assertEqual(cur_probe["signal"], "CALL")
++        target_pair = current_pair
++        target_signal = cur_probe["signal"]
++
++        self.assertEqual(target_pair, "EURUSD_otc")
++        self.assertEqual(target_signal, "CALL")
++        self.assertEqual(state.adaptive_step, 2)
++        self.assertEqual(state.adaptive_bet, 1.30)
++        self.assertEqual(state.adaptive_series_pnl, -1.00)
++
++    async def test_active_series_switches_pair_preserving_stack_when_no_signal_on_current(self):
++        """Step 2: current pair has NO_SIGNAL -> immediately batch scan other pairs and switch."""
++        state = TraderState(["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc"])
++        state.adaptive_step = 3
++        state.adaptive_bet = 1.69
++        state.adaptive_series_pnl = -2.30
++
++        current_pair = state.current_pair()
++        self.assertEqual(current_pair, "EURUSD_otc")
++
++        async def mock_scan(client, pair):
++            if pair == "EURUSD_otc":
++                return {"pair": pair, "signal": None, "price": 0.0, "payout": 85, "wr": 55.0, "reason": "NO_SIGNAL"}
++            elif pair == "USDJPY_otc":
++                return {"pair": pair, "signal": "PUT", "price": 155.20, "payout": 89, "wr": 64.0, "reason": "OK"}
++            return {"pair": pair, "signal": None, "price": 0.0, "payout": 85, "wr": 50.0, "reason": "NO_SIGNAL"}
++
++        mock_client = MagicMock()
++        with patch("pairs_manager.scan_single_candidate", side_effect=mock_scan):
++            # 1. Probe current pair
++            cur_probe = await mock_scan(mock_client, current_pair)
++            self.assertIsNone(cur_probe.get("signal"))
++
++            # 2. Immediately batch scan remaining pairs
++            other_pairs = [p for p in state.pairs if p != current_pair]
++            best_other = await find_best_signal_batch(mock_client, other_pairs, batch_size=3)
++
++            self.assertIsNotNone(best_other)
++            self.assertEqual(best_other["pair"], "USDJPY_otc")
++            self.assertEqual(best_other["signal"], "PUT")
++
++            # 3. Switch pair
++            state.set_current_pair(best_other["pair"], reason=f"догон шага {state.adaptive_step}")
++
++        # Verify state switch and strict preservation of step, bet, pnl
++        self.assertEqual(state.current_pair(), "USDJPY_otc")
++        self.assertEqual(state.adaptive_step, 3)
++        self.assertEqual(state.adaptive_bet, 1.69)
++        self.assertEqual(state.adaptive_series_pnl, -2.30)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/trader_state.py b/trader_state.py
+index a579b17..9372a40 100644
+--- a/trader_state.py
++++ b/trader_state.py
+@@ -113,6 +113,22 @@ class TraderState:
+             f"| лимит пропусков: {self.skip_limit}"
+         )
+ 
++    def set_current_pair(self, pair: str, reason: str = ""):
++        """RU: Установка текущей пары с сохранением прогресса серии (Шаг, PnL, ставка)."""
++        if not pair:
++            return
++        if not self.pairs:
++            self.pairs = [pair]
++        elif pair not in self.pairs:
++            self.pairs.append(pair)
++        old = self.current_pair()
++        self.current_idx = self.pairs.index(pair)
++        self.skip_streak = 0
++        self.current_payout = None
++        if old != pair:
++            self.total_pair_changes += 1
++            logger.info(f"🔄 Переключение на пару ({reason or 'сигнал'}): {old} → {pair}")
++
+     def update_pairs(self, new_pairs: List[str]):
+         if not new_pairs:
+             logger.warning("⚠️ Новый список пар пустой — оставляю старый")

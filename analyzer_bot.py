@@ -811,7 +811,7 @@ class Trader:
                             f"   ⏸ На {current_pair} нет сигнала — мгновенный параллельный поиск догона "
                             f"по остальным {len(other_pairs)} парам (батчами по 3)..."
                         )
-                        best_other = await find_best_signal_batch(client, other_pairs, batch_size=3, stopper=self.stopper)
+                        best_other = await find_best_signal_sequential(client, other_pairs, stopper=self.stopper)
                         if best_other:
                             target_pair = best_other["pair"]
                             target_signal = best_other["signal"]
@@ -829,7 +829,7 @@ class Trader:
                 else:
                     # Серия НЕ активна (Шаг 1): сканируем пул пар параллельно батчами по 3
                     logger.info(f"\n🔎 [ПОИСК ВХОДА (ШАГ 1)] Параллельное сканирование {len(self.state.pairs)} пар (батчами по 3)...")
-                    best = await find_best_signal_batch(client, self.state.pairs, batch_size=3, stopper=self.stopper)
+                    best = await find_best_signal_sequential(client, self.state.pairs, stopper=self.stopper)
                     if best:
                         target_pair = best["pair"]
                         target_signal = best["signal"]

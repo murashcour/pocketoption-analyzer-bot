@@ -3,9 +3,15 @@
 market_data.py: Получение свечей, актуальных цен и безопасная работа с балансом.
 Market candle feeds, real-time price discovery, safe balance query, and candle boundary synchronization.
 
-[Arena.ai Agent / Рефакторинг]:
-  - RU: Выделение работы со свечами и балансом в единую библиотеку рыночных данных.
-  - EN: Modular extraction of candle retrieval, live price fetching, and balance polling.
+[Arena.ai Agent / Патч: Жесткое 30с кэширование свечей]:
+  - RU: 1. Глобальный кэш _CANDLES_CACHE = {pair: (timestamp, candles)}.
+        2. При запросе свечей реже чем раз в 30 сек — возврат из памяти без API вызова.
+        3. При истечении 30 сек — быстрый инкрементальный запрос только 5 последних свечей.
+        4. Первичный круг наполняет кэш (100 свечей), последующие круги мгновенны.
+  - EN: 1. Global in-memory candle cache _CANDLES_CACHE = {pair: (timestamp, candles)}.
+        2. Sub-30s requests are served instantly from memory without broker API hits.
+        3. Stale cache (>30s) triggers fast incremental fetch of latest 5 candles only.
+        4. First circle seeds full history; subsequent circles are instantaneous.
 [DeepSeek / Исходный код]:
   - RU: Метод get_candles_live с fallback на get_candles, защита от бага баланса $-1.00.
   - EN: get_candles_live method with legacy fallback, $-1.00 API balance glitch protection.
@@ -17,13 +23,80 @@ from typing import List, Optional
 from candles import get_close
 from config_manager import logger
 
+# =====================================================================
+# [Arena.ai Agent / Глобальный кэш свечей]
+# RU: Глобальный кэш свечей: {pair: (timestamp, candles), (pair, period): (timestamp, candles)}.
+# EN: Global candle cache eliminating WebSocket serialization bottlenecks.
+# =====================================================================
+_CANDLES_CACHE = {}
+
+
+def clear_candles_cache(pair: Optional[str] = None):
+    """RU: Очистка кэша свечей (всего или по конкретной паре). / EN: Clear candle cache."""
+    global _CANDLES_CACHE
+    if pair is None:
+        _CANDLES_CACHE.clear()
+    else:
+        keys_to_del = [k for k in _CANDLES_CACHE if k == pair or (isinstance(k, tuple) and k[0] == pair)]
+        for k in keys_to_del:
+            _CANDLES_CACHE.pop(k, None)
+
+
+def _merge_candles(old_candles: list, new_candles: list, max_candles: int = 150) -> list:
+    """
+    RU: Слияние старых кэшированных свечей с обновленными (последние 5 свечей)
+        с дедупликацией по timestamp/time или замене хвоста.
+    EN: Merge cached historical candles with recent updates (latest 5 candles).
+    """
+    if not old_candles:
+        return list(new_candles)
+    if not new_candles:
+        return list(old_candles)
+
+    # Попытка дедупликации по метке времени (timestamp / time)
+    try:
+        def _get_ts(c):
+            if isinstance(c, dict):
+                return c.get("time") or c.get("timestamp")
+            if hasattr(c, "time"):
+                return getattr(c, "time")
+            if hasattr(c, "timestamp"):
+                return getattr(c, "timestamp")
+            if isinstance(c, (tuple, list)) and len(c) > 0:
+                return c[0]
+            return None
+
+        if _get_ts(old_candles[-1]) is not None and _get_ts(new_candles[0]) is not None:
+            candles_dict = {}
+            for c in old_candles:
+                ts = _get_ts(c)
+                if ts is not None:
+                    candles_dict[ts] = c
+            for c in new_candles:
+                ts = _get_ts(c)
+                if ts is not None:
+                    candles_dict[ts] = c
+            sorted_keys = sorted(candles_dict.keys())
+            merged = [candles_dict[k] for k in sorted_keys]
+            return merged[-max_candles:]
+    except Exception as e:
+        logger.debug(f"_merge_candles error: {e}")
+
+    # Fallback слияние: замена хвоста свечей
+    n = len(new_candles)
+    if len(old_candles) >= n:
+        merged = old_candles[:-n] + new_candles
+    else:
+        merged = new_candles
+    return merged[-max_candles:]
+
 
 # =====================================================================
 # [DeepSeek / Исходный код: PATCH_004]
-# RU: Получение истории свечей через live stream с fallback на REST метод.
-# EN: Retrieve historical candle stream with fallback to standard REST endpoint.
+# RU: Прямое получение истории свечей через live stream с fallback на get_candles.
+# EN: Raw historical candle retrieval without caching layer.
 # =====================================================================
-async def fetch_candles(client, asset: str, period: int, count: int) -> List:
+async def _fetch_candles_raw(client, asset: str, period: int, count: int) -> List:
     try:
         if hasattr(client, "get_candles_live"):
             result = []
@@ -49,6 +122,60 @@ async def fetch_candles(client, asset: str, period: int, count: int) -> List:
 
 
 # =====================================================================
+# [Arena.ai Agent / Патч: fetch_candles с жестким кэшированием (30с)]
+# RU: Получение свечей с кэшем на 30 сек и инкрементальным добором 5 свечей.
+# EN: Candle retrieval with 30-second TTL cache and 5-candle delta refresh.
+# =====================================================================
+async def fetch_candles(client, asset: str, period: int = 60, count: int = 100) -> List:
+    """
+    RU: Получение свечей с жестким 30-секундным кэшированием:
+        - Если прошло < 30 сек: возвращаются свечи из кэша без запроса к API.
+        - Если прошло >= 30 сек: запрашиваются только последние 5 свечей для быстрого обновления.
+        - Если в кэше данных еще нет: запрашивается полная история (count свечей).
+    EN: Retrieve candles with aggressive 30s caching:
+        - Sub-30s: returns cached candles without broker API hit.
+        - Over 30s: fetches only latest 5 candles to refresh data quickly.
+        - Empty cache: seeds with full historical count (e.g. 100 candles).
+    """
+    global _CANDLES_CACHE
+    now = time.time()
+    cache_key = (asset, period)
+
+    # 1. Проверяем наличие в кэше
+    cached_entry = _CANDLES_CACHE.get(cache_key) or _CANDLES_CACHE.get(asset)
+
+    if cached_entry:
+        last_ts, cached_candles = cached_entry
+        elapsed = now - last_ts
+
+        # 2. Если прошло меньше 30 секунд — возвращаем из кэша БЕЗ запроса к API
+        if elapsed < 30.0 and cached_candles and len(cached_candles) >= 30:
+            return cached_candles[-count:] if len(cached_candles) > count else cached_candles
+
+        # 3. Если прошло >= 30 секунд — запрашиваем ТОЛЬКО 5 свечей для быстрого обновления
+        if cached_candles and len(cached_candles) >= 30:
+            new_5 = await _fetch_candles_raw(client, asset, period, 5)
+            if new_5:
+                merged = _merge_candles(cached_candles, new_5)
+                _CANDLES_CACHE[cache_key] = (now, merged)
+                _CANDLES_CACHE[asset] = (now, merged)
+                return merged[-count:] if len(merged) > count else merged
+            else:
+                # В случае сетевой задержки возвращаем имеющийся кэш
+                return cached_candles[-count:] if len(cached_candles) > count else cached_candles
+
+    # 4. Первичный запрос (первый круг, кэша еще нет) — запрашиваем полную историю (count)
+    req_count = max(count, 100)
+    raw = await _fetch_candles_raw(client, asset, period, req_count)
+    if raw:
+        _CANDLES_CACHE[cache_key] = (now, raw)
+        _CANDLES_CACHE[asset] = (now, raw)
+        return raw[-count:] if len(raw) > count else raw
+
+    return []
+
+
+# =====================================================================
 # [DeepSeek / Исходный код: SAFE_BALANCE]
 # RU: Безопасное чтение баланса с защитой от возврата отрицательных значений (баг API).
 # EN: Safe balance fetch with retries against negative $-1.00 broker API glitch.
@@ -67,11 +194,21 @@ async def _safe_get_balance(client, max_retries=3, delay=5) -> float:
 
 
 # =====================================================================
-# [DeepSeek / Исходный код]
-# RU: Определение актуальной цены из формирующейся свечи (forming) или закрытой.
-# EN: Current price discovery from live forming candle or latest closed bar.
+# [DeepSeek / Исходный код] + [Arena.ai Agent / Кэш цен]
+# RU: Определение актуальной цены (сначала проверка свежего кэша, затем fallback).
+# EN: Current price discovery checking fresh candle cache before API call.
 # =====================================================================
 async def get_current_price(client, pair: str) -> Optional[float]:
+    # 1. Быстрая проверка свежего кэша (< 30 сек)
+    cached_entry = _CANDLES_CACHE.get((pair, 60)) or _CANDLES_CACHE.get(pair)
+    if cached_entry:
+        last_ts, cached_candles = cached_entry
+        if (time.time() - last_ts) < 30.0 and cached_candles:
+            try:
+                return get_close(cached_candles[-1])
+            except Exception:
+                pass
+
     try:
         async for closed, forming in client.get_candles_live(pair, 60, 100):
             if isinstance(forming, dict) and "close" in forming:

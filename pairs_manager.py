@@ -613,11 +613,10 @@ async def load_currency_pairs(client) -> List[str]:
     min_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
     return _filter_pairs_by_stats(pairs, min_wr)
 
-
 # =====================================================================
-# [Arena.ai Agent / Параллельное сканирование пар]
-# RU: Параллельное зондирование пар батчами по 3 штуки через asyncio.gather.
-# EN: Parallel candidate pair scanning in batches of 3 via asyncio.gather.
+# [Arena.ai Agent / Последовательный сканер с кэшированием]
+# RU: Последовательный опрос пар без asyncio.gather с использованием _CANDLES_CACHE.
+# EN: Sequential candidate pair scanning (no asyncio.gather) leveraging _CANDLES_CACHE.
 # =====================================================================
 async def scan_single_candidate(client, pair: str) -> dict:
     """RU: Быстрый опрос пары: проверка payout + расчет сигнала стратегии."""
@@ -643,50 +642,34 @@ async def scan_single_candidate(client, pair: str) -> dict:
         return {"pair": pair, "signal": None, "price": None, "payout": None, "reason": "ERROR", "wr": 0.0}
 
 
-async def find_best_signal_batch(
+async def find_best_signal_sequential(
     client,
     candidate_pairs: list,
-    batch_size: int = 3,
-    stopper = None
+    stopper = None,
+    **kwargs
 ) -> Optional[dict]:
     """
-    RU: Параллельное сканирование пар батчами по batch_size (3 пары) через asyncio.gather.
-        Ранжирует подтвержденные сигналы по Winrate (48ч) и Payout и возвращает лучший.
-    EN: Concurrently scan candidate pairs in batches of 3 using asyncio.gather.
-        Ranks confirmed signals by 48h winrate and payout, returning the best candidate.
+    RU: Последовательный перебор пар (без asyncio.gather) с использованием _CANDLES_CACHE.
+        Первый круг медленный (6с/пара, наполнение кэша), последующие круги мгновенны (< 30с) или быстры (5 свечей).
+    EN: Sequential pair scanning (no asyncio.gather) leveraging _CANDLES_CACHE.
+        Initial cycle seeds cache; subsequent cycles are instant or fetch 5 candles only.
     """
-    import asyncio
     if not candidate_pairs:
         return None
 
-    # Ограничиваем batch_size ровно 3 (согласно требованию к WebSocket)
-    batch_size = max(1, min(batch_size, 3))
-
-    for i in range(0, len(candidate_pairs), batch_size):
+    for pair in candidate_pairs:
         if stopper and hasattr(stopper, "requested") and stopper.requested():
             return None
 
-        batch = candidate_pairs[i:i + batch_size]
-        tasks = [scan_single_candidate(client, p) for p in batch]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        signals_found = []
-        for r in results:
-            if isinstance(r, dict) and r.get("signal") in ("CALL", "PUT"):
-                signals_found.append(r)
-
-        if signals_found:
-            # Сортировка: приоритет 1 = Winrate (48ч), приоритет 2 = Payout
-            signals_found.sort(
-                key=lambda x: (float(x.get("wr") or 0.0), float(x.get("payout") or 0.0)),
-                reverse=True
-            )
-            best = signals_found[0]
+        probe = await scan_single_candidate(client, pair)
+        if probe.get("signal") in ("CALL", "PUT"):
             logger.info(
-                f"⚡ [ПАРАЛЛЕЛЬНЫЙ СКАНЕР] Сигналов в батче: {len(signals_found)}. "
-                f"Выбран: {best['pair']} -> {best['signal']} @ {best['price']} "
-                f"(WR 48ч: {best['wr']:.1f}%, Payout: {best['payout']}%)"
+                f"⚡ [СКАНЕР] Найден сигнал на {pair} -> {probe['signal']} @ {probe['price']} "
+                f"(WR 48ч: {probe.get('wr', 0.0):.1f}%, Payout: {probe.get('payout')}%)"
             )
-            return best
+            return probe
 
     return None
+
+
+find_best_signal_batch = find_best_signal_sequential
