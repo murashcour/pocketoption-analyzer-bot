@@ -91,6 +91,7 @@ from pairs_manager import (
     _resolve_stats_file,
     check_payout,
     find_best_signal_batch,
+    find_best_signal_sequential,
     get_pair_winrate,
     get_payout_range,
     load_currency_pairs,
