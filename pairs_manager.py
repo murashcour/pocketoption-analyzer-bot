@@ -150,65 +150,89 @@ async def _ensure_good_payout(client, pair: str, step_name: str, state, stopper)
 # RU: Загрузка и обновление кеша статистики бэктестов по локальным CSV свечам (48ч).
 # EN: Load and periodically recalculate backtest winrates from historical CSV data (48h).
 # =====================================================================
+_STATS_CACHE = {}
+_STATS_CACHE_MTIME = 0
+_STATS_CACHE_FILE = ""
+
+
 def _resolve_stats_file(strategy_mode: Optional[str] = None) -> str:
-    """RU: Определение актуального файла статистики по стратегии с fallback."""
+    """RU: Канонический файл статистики по активной стратегии."""
     strat = strategy_mode or CFG.get("strategy_mode", "FlipCore")
     if strat == "FlipCore":
-        candidates = ["pair_stats_flip_core.json", "pair_stats.json", "pair_stats_flip_core_real.json", "pair_stats_sr_cci.json"]
+        return "pair_stats_flip_core.json"
     elif strat == "SR_CCI":
-        candidates = ["pair_stats_sr_cci.json", "pair_stats.json", "pair_stats_classic.json"]
+        return "pair_stats_sr_cci.json"
     else:
-        candidates = ["pair_stats_classic.json", "pair_stats.json", "pair_stats_sr_cci.json"]
-
-    for cand in candidates:
-        if os.path.exists(os.path.join(BASE_DIR, cand)):
-            return cand
-    return candidates[0]
+        return "pair_stats_classic.json"
 
 
-def _load_pair_stats(min_winrate: float = 50.0, filename: Optional[str] = None):
+def _get_all_cached_stats(filename: Optional[str] = None) -> dict:
+    """RU: Быстрое чтение парсера статистики из памяти RAM с авто-обновлением по mtime файла."""
+    global _STATS_CACHE, _STATS_CACHE_MTIME, _STATS_CACHE_FILE
     target_file = filename or _resolve_stats_file()
     p = os.path.join(BASE_DIR, target_file)
+
     if not os.path.exists(p):
         if target_file != "pair_stats.json" and os.path.exists(os.path.join(BASE_DIR, "pair_stats.json")):
             target_file = "pair_stats.json"
             p = os.path.join(BASE_DIR, target_file)
         else:
-            logger.warning(f"📊 {target_file} не найден — фильтр по истории пока не активен")
             return {}
 
     try:
+        mtime = os.path.getmtime(p)
+        if _STATS_CACHE and _STATS_CACHE_FILE == target_file and _STATS_CACHE_MTIME == mtime:
+            return _STATS_CACHE
+
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
+
+        parsed = {}
+        for pair, st in data.items():
+            wr = None
+            if isinstance(st, dict):
+                if "winrate" in st:
+                    wr = float(st["winrate"])
+                elif "wr" in st:
+                    wr = float(st["wr"])
+                elif "wins" in st and "losses" in st:
+                    total = st["wins"] + st["losses"]
+                    if total > 0:
+                        wr = (st["wins"] / total) * 100.0
+            elif isinstance(st, (int, float)):
+                wr = float(st)
+            if wr is not None:
+                parsed[pair] = wr
+
+        _STATS_CACHE = parsed
+        _STATS_CACHE_MTIME = mtime
+        _STATS_CACHE_FILE = target_file
+        return _STATS_CACHE
     except Exception as e:
-        logger.error(f"❌ {target_file} битый: {e} — без фильтра")
+        logger.error(f"❌ Ошибка чтения {target_file}: {e}")
         return {}
 
-    good = {}
-    for pair, st in data.items():
-        wr = None
-        if isinstance(st, dict):
-            if "winrate" in st:
-                wr = float(st["winrate"])
-            elif "wr" in st:
-                wr = float(st["wr"])
-            elif "wins" in st and "losses" in st:
-                total = st["wins"] + st["losses"]
-                if total > 0:
-                    wr = (st["wins"] / total) * 100.0
-        elif isinstance(st, (int, float)):
-            wr = float(st)
 
-        if wr is not None and wr >= min_winrate:
-            good[pair] = wr
+def _load_pair_stats(min_winrate: Optional[float] = None, filename: Optional[str] = None, verbose: bool = True) -> dict:
+    cfg_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
+    threshold = float(min_winrate) if (min_winrate is not None and float(min_winrate) > 0.0) else cfg_wr
+    target_file = filename or _resolve_stats_file()
+    all_stats = _get_all_cached_stats(filename=target_file)
+    if not all_stats:
+        if verbose:
+            logger.warning(f"📊 {target_file} не найден или пуст — фильтр по истории пока не активен")
+        return {}
 
-    logger.info(f"📊 pair_stats [{target_file}]: {len(good)}/{len(data)} пар с Winrate ≥ {min_winrate:.1f}%")
+    good = {p: wr for p, wr in all_stats.items() if wr >= threshold}
+    if verbose:
+        logger.info(f"📊 pair_stats [{target_file}]: {len(good)}/{len(all_stats)} пар с Winrate ≥ {threshold:.1f}%")
     return good
 
 
 def get_pair_winrate(pair: str, strategy_mode: Optional[str] = None) -> Optional[float]:
-    """RU: Получение исторического WR для конкретной пары."""
-    stats = _load_pair_stats(0.0)
+    """RU: Получение исторического WR для конкретной пары (из кеша RAM)."""
+    target_file = _resolve_stats_file(strategy_mode)
+    stats = _get_all_cached_stats(filename=target_file)
     return stats.get(pair)
 
 
@@ -444,6 +468,10 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool
             gen_path = os.path.join(BASE_DIR, "pair_stats.json")
             with open(gen_path, "w", encoding="utf-8") as f:
                 json.dump(stats, f, indent=2, ensure_ascii=False)
+
+            # Сбрасываем кеш RAM для мгновенного подхвата свежих данных
+            global _STATS_CACHE_MTIME
+            _STATS_CACHE_MTIME = 0
         except Exception as e:
             logger.error(f"❌ Ошибка сохранения статистики: {e}")
 
@@ -451,34 +479,54 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool
 update_sr_cci_stats_if_needed = update_pair_stats_if_needed
 
 
-def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None):
+def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None) -> list:
     if not CFG.get("pair_stats_enabled", True):
+        logger.info("ℹ️ [WR-ФИЛЬТР] Фильтрация по истории отключена в настройках (pair_stats_enabled = False)")
         return pairs
 
-    threshold = min_winrate if min_winrate is not None else float(CFG.get("pair_stats_min_winrate", 50.0))
+    cfg_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
+    threshold = float(min_winrate) if (min_winrate is not None and float(min_winrate) > 0.0) else cfg_wr
     stats_file = _resolve_stats_file()
-    good = _load_pair_stats(threshold, filename=stats_file)
-    if not good:
-        # Попробуем загрузить общий pair_stats.json
-        good = _load_pair_stats(threshold, filename="pair_stats.json")
-        if not good:
-            return pairs
+    all_stats = _get_all_cached_stats(filename=stats_file)
+    if not all_stats and stats_file != "pair_stats.json":
+        all_stats = _get_all_cached_stats(filename="pair_stats.json")
 
+    if not all_stats:
+        logger.warning(f"⚠ [WR-ФИЛЬТР] Статистика бэктеста {stats_file} пуста или не найдена — фильтр по Winrate не применён")
+        return pairs
+
+    good = {p: wr for p, wr in all_stats.items() if wr >= threshold}
     filtered = [p for p in pairs if p in good]
+
+    logger.info(
+        f"📊 [WR-ФИЛЬТР] Загружено {len(all_stats)} пар из {stats_file}. "
+        f"Подходят под WR ≥ {threshold:.1f}%: {len(filtered)}/{len(pairs)} пар"
+    )
+
+    # Если после фильтра осталось меньше 2 пар (0 или 1), делаем fallback на топ пар по WR (НЕ сбрасывая ко всем 79 парам)
     if len(filtered) < 2:
-        logger.warning(f"⚠ После WR-фильтра осталось {len(filtered)} пар — fallback на топ пар по Winrate")
-        all_stats = _load_pair_stats(0.0, filename=stats_file) or _load_pair_stats(0.0, filename="pair_stats.json")
-        if all_stats:
-            sorted_pairs = sorted([p for p in pairs if p in all_stats], key=lambda x: all_stats.get(x, 0.0), reverse=True)
-            if sorted_pairs:
-                fallback = sorted_pairs[:max(5, len(pairs))]
-                logger.info(f"🔄 Fallback (топ Winrate): {fallback}")
-                return fallback
+        logger.warning(
+            f"⚠ [WR-ФИЛЬТР] С порогом ≥ {threshold:.1f}% осталось {len(filtered)} пар — fallback на топ пар по Winrate"
+        )
+        sorted_pairs = sorted(
+            [p for p in pairs if p in all_stats],
+            key=lambda x: all_stats.get(x, 0.0),
+            reverse=True
+        )
+        if sorted_pairs:
+            fallback = sorted_pairs[:max(4, min(10, len(pairs)))]
+            top_info = ", ".join([f"{p} ({all_stats[p]:.1f}%)" for p in fallback])
+            logger.info(f"🔄 Fallback (топ Winrate): {top_info}")
+            return fallback
+        logger.warning("⚠ [WR-ФИЛЬТР] Нет данных в бэктесте для fallback — сохраняю текущий список")
         return pairs
 
     dropped = [p for p in pairs if p not in good]
     if dropped:
-        logger.info(f"📊 [WR-ФИЛЬТР ({threshold:.1f}%)] Отобрано {len(filtered)} пар. Отсеяно {len(dropped)}: {dropped[:5]}{'...' if len(dropped) > 5 else ''}")
+        logger.info(
+            f"📊 [WR-ФИЛЬТР ({threshold:.1f}%)] Отобрано {len(filtered)} пар. "
+            f"Отсеяно {len(dropped)}: {dropped[:5]}{'...' if len(dropped) > 5 else ''}"
+        )
     return filtered
 
 
@@ -562,4 +610,5 @@ async def load_currency_pairs(client) -> List[str]:
     real_in = [p for p in pairs if not p.endswith("_otc")]
     logger.info(f"📋 Прошли фильтр payout: {len(pairs)} пар (OTC: {len(otc_in)}, REAL: {len(real_in)})")
 
-    return _filter_pairs_by_stats(pairs, CFG.get("pair_stats_min_winrate", 50.0))
+    min_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
+    return _filter_pairs_by_stats(pairs, min_wr)
