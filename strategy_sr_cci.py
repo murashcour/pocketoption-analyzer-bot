@@ -267,8 +267,8 @@ def find_zones(candles: list, left: int = 4, right: int = 2, atr_mult: float = 0
 # RU: Полный анализ пары по логике SR_CCI (касание зоны + экстремум CCI + 5м тренд + ADX <= 25 + Дивергенция).
 # EN: Full SR_CCI analysis (zone touch in 3 candles + CCI extreme + 5m trend + ADX <= 25 + Divergence).
 # =====================================================================
-async def full_analysis_sr_cci(client, pair: str, cfg: dict, fetch_candles, get_current_price) -> Tuple[Optional[str], Optional[float], str]:
-    c1 = await fetch_candles(client, pair, 60, 100)
+async def full_analysis_sr_cci(client, pair: str, cfg: dict, fetch_candles, get_current_price, force_refresh: bool = False) -> Tuple[Optional[str], Optional[float], str]:
+    c1 = await fetch_candles(client, pair, 60, 100, force_refresh=force_refresh)
     if not c1 or len(c1) < 50:
         return None, None, "NO_DATA"
 
@@ -285,6 +285,7 @@ async def full_analysis_sr_cci(client, pair: str, cfg: dict, fetch_candles, get_
     right = cfg.get("sr_cci_right", 2)
     zones = find_zones(c1, left=left, right=right)
     if not zones:
+        logger.info(f"   [SR_CCI] {pair}: NO_ZONES (свечей: {len(c1)}, CCI: {cci_val:.1f})")
         return None, None, "NO_ZONES"
 
     signal = None
@@ -312,6 +313,7 @@ async def full_analysis_sr_cci(client, pair: str, cfg: dict, fetch_candles, get_
         signal = "PUT"
 
     if not signal:
+        logger.info(f"   [SR_CCI] {pair}: NO_SIGNAL (зон: {len(zones)}, CCI: {cci_val:.1f}, sup: {touched_support}, res: {touched_resistance})")
         return None, None, "NO_SIGNAL"
 
     # 2. Фильтр старшего 5м тренда (если включен)

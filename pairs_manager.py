@@ -638,7 +638,7 @@ async def scan_single_candidate(client, pair: str, force_refresh: bool = False) 
             "wr": wr
         }
     except Exception as e:
-        logger.debug(f"scan_single_candidate({pair}) error: {e}")
+        logger.warning(f"scan_single_candidate({pair}) ERROR: {type(e).__name__}: {e}")
         return {"pair": pair, "signal": None, "price": None, "payout": None, "reason": "ERROR", "wr": 0.0}
 
 
