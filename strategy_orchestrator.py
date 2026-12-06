@@ -47,7 +47,7 @@ except ImportError:
 # RU: Главная функция полного анализа рынка; делегирует выбранной стратегии.
 # EN: Master full_analysis entrypoint routing to active configured strategy.
 # =====================================================================
-async def full_analysis(client, pair: str) -> Tuple[Optional[str], Optional[float], str]:
+async def full_analysis(client, pair: str, force_refresh: bool = False) -> Tuple[Optional[str], Optional[float], str]:
     """
     RU: Мульти-ТФ анализ: 1м + 5м + S/R + ATR + фильтры. Возвращает (сигнал, цена, причина).
     EN: Multi-TF analysis: 1m + 5m + S/R + ATR + filters. Returns (signal, price, reason).
@@ -60,7 +60,7 @@ async def full_analysis(client, pair: str) -> Tuple[Optional[str], Optional[floa
     # EN: Route to FlipCore engine when configured
     if strat_mode == "FlipCore":
         if FLIP_CORE_AVAILABLE:
-            return await full_analysis_flip_core(client, pair, CFG, fetch_candles, get_current_price)
+            return await full_analysis_flip_core(client, pair, CFG, fetch_candles, get_current_price, force_refresh=force_refresh)
         else:
             logger.error("   ❌ Модуль strategy_flip_core недоступен! Проверьте импорт.")
             return None, None, "FLIP_CORE_UNAVAILABLE"
@@ -69,14 +69,14 @@ async def full_analysis(client, pair: str) -> Tuple[Optional[str], Optional[floa
     # RU: Маршрутизация на SR_CCI (BinoView clone)
     # EN: Route to SR_CCI engine (BinoView clone)
     if strat_mode == "SR_CCI":
-        return await full_analysis_sr_cci(client, pair, CFG, fetch_candles, get_current_price)
+        return await full_analysis_sr_cci(client, pair, CFG, fetch_candles, get_current_price, force_refresh=force_refresh)
 
     # =================================================================
     # [DeepSeek / Исходный код: Classic-стратегия]
     # RU: Быстрый первичный скрининг 1-минутных свечей
     # EN: Fast initial screening of 1-minute candle series
     # =================================================================
-    c1 = await fetch_candles(client, pair, 60, 100)
+    c1 = await fetch_candles(client, pair, 60, 100, force_refresh=force_refresh)
     if not c1 or len(c1) < 50:
         logger.info(f"   [{pair}] Мало данных 1м")
         return None, None, "NO_DATA"

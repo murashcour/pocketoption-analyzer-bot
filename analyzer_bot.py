@@ -798,7 +798,7 @@ class Trader:
                     )
 
                     # 1. Сначала проверяем текущую пару серии
-                    cur_probe = await scan_single_candidate(client, current_pair)
+                    cur_probe = await scan_single_candidate(client, current_pair, force_refresh=True)
                     if cur_probe.get("signal") in ("CALL", "PUT"):
                         target_pair = current_pair
                         target_signal = cur_probe["signal"]

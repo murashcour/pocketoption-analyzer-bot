@@ -777,6 +777,11 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
         deal["step"] = cur_step
 
         await _wait_close(deal, stopper, state, client)
+        try:
+            from market_data import clear_candles_cache
+            clear_candles_cache(pair)
+        except Exception:
+            pass
         if stopper.requested():
             return False
 
@@ -928,6 +933,11 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 return False
 
         await _wait_close(deal, stopper, state, client)
+        try:
+            from market_data import clear_candles_cache
+            clear_candles_cache(pair)
+        except Exception:
+            pass
         if stopper.requested():
             return False
 

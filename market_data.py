@@ -126,7 +126,7 @@ async def _fetch_candles_raw(client, asset: str, period: int, count: int) -> Lis
 # RU: Получение свечей с кэшем на 30 сек и инкрементальным добором 5 свечей.
 # EN: Candle retrieval with 30-second TTL cache and 5-candle delta refresh.
 # =====================================================================
-async def fetch_candles(client, asset: str, period: int = 60, count: int = 100) -> List:
+async def fetch_candles(client, asset: str, period: int = 60, count: int = 100, force_refresh: bool = False) -> List:
     """
     RU: Получение свечей с жестким 30-секундным кэшированием:
         - Если прошло < 30 сек: возвращаются свечи из кэша без запроса к API.
@@ -141,7 +141,10 @@ async def fetch_candles(client, asset: str, period: int = 60, count: int = 100) 
     now = time.time()
     cache_key = (asset, period)
 
-    # 1. Проверяем наличие в кэше
+# Добавляем определение переменной
+    effective_ttl = 30.0 
+
+# 1. Проверяем наличие в кэше
     cached_entry = _CANDLES_CACHE.get(cache_key) or _CANDLES_CACHE.get(asset)
 
     if cached_entry:
@@ -149,7 +152,7 @@ async def fetch_candles(client, asset: str, period: int = 60, count: int = 100) 
         elapsed = now - last_ts
 
         # 2. Если прошло меньше 30 секунд — возвращаем из кэша БЕЗ запроса к API
-        if elapsed < 30.0 and cached_candles and len(cached_candles) >= 30:
+        if elapsed < effective_ttl and cached_candles and len(cached_candles) >= 30:
             return cached_candles[-count:] if len(cached_candles) > count else cached_candles
 
         # 3. Если прошло >= 30 секунд — запрашиваем ТОЛЬКО 5 свечей для быстрого обновления
@@ -265,3 +268,14 @@ async def _wait_candle_start(stopper, max_sec: int = 8) -> bool:
 # =====================================================================
 async def _check_momentum(client, pair: str, signal: str, entry_price: float) -> bool:
     return True
+
+def clear_candles_cache(asset: str = None):
+    """RU: Очистка кэша (всего или конкретной пары). / EN: Clear cache (all or specific asset)."""
+    global _CANDLES_CACHE
+    if asset is None:
+        _CANDLES_CACHE.clear()
+    else:
+        keys_to_delete = [k for k in _CANDLES_CACHE.keys() if k == asset or k.startswith(f"{asset}|")]
+        for k in keys_to_delete:
+            del _CANDLES_CACHE[k]
+

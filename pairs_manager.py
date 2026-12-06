@@ -618,7 +618,7 @@ async def load_currency_pairs(client) -> List[str]:
 # RU: Последовательный опрос пар без asyncio.gather с использованием _CANDLES_CACHE.
 # EN: Sequential candidate pair scanning (no asyncio.gather) leveraging _CANDLES_CACHE.
 # =====================================================================
-async def scan_single_candidate(client, pair: str) -> dict:
+async def scan_single_candidate(client, pair: str, force_refresh: bool = False) -> dict:
     """RU: Быстрый опрос пары: проверка payout + расчет сигнала стратегии."""
     try:
         from strategy_orchestrator import full_analysis
@@ -627,7 +627,7 @@ async def scan_single_candidate(client, pair: str) -> dict:
         if pay is None or pay < pmin or pay > pmax:
             return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "BAD_PAYOUT", "wr": 0.0}
 
-        signal, price, reason = await full_analysis(client, pair)
+        signal, price, reason = await full_analysis(client, pair, force_refresh=force_refresh)
         wr = get_pair_winrate(pair) or 0.0
         return {
             "pair": pair,
