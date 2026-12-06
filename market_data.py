@@ -147,7 +147,7 @@ async def fetch_candles(client, asset: str, period: int = 60, count: int = 100, 
 # 1. Проверяем наличие в кэше
     cached_entry = _CANDLES_CACHE.get(cache_key) or _CANDLES_CACHE.get(asset)
 
-    if cached_entry:
+    if cached_entry and not force_refresh:
         last_ts, cached_candles = cached_entry
         elapsed = now - last_ts
 
