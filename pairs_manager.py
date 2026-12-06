@@ -661,7 +661,7 @@ async def find_best_signal_sequential(
         if stopper and hasattr(stopper, "requested") and stopper.requested():
             return None
 
-        probe = await scan_single_candidate(client, pair)
+        probe = await scan_single_candidate(client, pair, force_refresh=True)
         if probe.get("signal") in ("CALL", "PUT"):
             logger.info(
                 f"⚡ [СКАНЕР] Найден сигнал на {pair} -> {probe['signal']} @ {probe['price']} "
