@@ -392,7 +392,8 @@ async def full_analysis_flip_core(
     pair: str,
     cfg: dict,
     fetch_candles,
-    get_current_price
+    get_current_price,
+    force_refresh: bool = False
 ) -> Tuple[Optional[str], Optional[float], str]:
     """
     RU: Полный анализ Flip Core EV+ со всеми фильтрами качества.
@@ -400,7 +401,7 @@ async def full_analysis_flip_core(
     """
     # 1. Загрузка свечей рабочего таймфрейма (дефолт 60с = 1м, 200 баров)
     tf = int(cfg.get("flip_core_timeframe", cfg.get("timeframe", 60)))
-    c1 = await fetch_candles(client, pair, tf, 200)
+    c1 = await fetch_candles(client, pair, tf, 200, force_refresh=force_refresh)
     if not c1 or len(c1) < 50:
         return None, None, "NO_DATA"
 
@@ -494,7 +495,7 @@ async def full_analysis_flip_core(
     if cfg.get("flip_core_use_htf_trend", False):
         htf_tf = int(cfg.get("flip_core_htf_tf", 300))
         htf_ema_len = int(cfg.get("flip_core_htf_ema_len", 50))
-        c_htf = await fetch_candles(client, pair, htf_tf, 60)
+        c_htf = await fetch_candles(client, pair, htf_tf, 60, force_refresh=force_refresh)
         if not check_htf_trend(c_htf, raw_sig, htf_ema_len):
             logger.info(f"   [FLIP_CORE_EV+] {pair} {raw_sig} отклонен: конфликт с глобальным трендом HTF TF={htf_tf}")
             return None, price, "HTF_TREND_CONFLICT"
