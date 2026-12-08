@@ -18,6 +18,8 @@ from config_manager import CFG, logger
 
 try:
     import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.util import Retry
     REQUESTS_AVAILABLE = True
 except ImportError:
     REQUESTS_AVAILABLE = False
@@ -36,6 +38,25 @@ NEWS_LAST_LOAD = 0.0
 # RU: Запрос календаря экономических событий через TradingView REST API.
 # EN: Fetch upcoming economic events calendar from TradingView REST API.
 # =====================================================================
+
+# =====================================================================
+# [Fix] Безопасная сессия с повторными попытками для сетевых запросов
+# =====================================================================
+def get_session_with_retries():
+    if not REQUESTS_AVAILABLE:
+        return None
+    session = requests.Session()
+    retry_strategy = Retry(
+        total=5,
+        backoff_factor=1,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=['GET']
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
+    session.mount('http://', adapter)
+    session.mount('https://', adapter)
+    return session
+
 def fetch_news_calendar() -> list:
     if not REQUESTS_AVAILABLE:
         logger.warning("⚠️ requests не установлен — новости недоступны")
@@ -56,7 +77,8 @@ def fetch_news_calendar() -> list:
             "to": to_date,
         }
 
-        r = requests.get(url, headers=headers, params=params, timeout=15)
+        session = get_session_with_retries()
+        r = session.get(url, headers=headers, params=params, timeout=15)
         if r.status_code != 200:
             logger.warning(f"⚠️ TradingView API: HTTP {r.status_code}")
             return []
