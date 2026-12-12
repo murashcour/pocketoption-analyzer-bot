@@ -220,7 +220,9 @@ async def download_pair_from_pocketoption(client, pair: str, window_hours: float
     """Скачивает 1m свечи с Pocket Option и сохраняет с обрезкой до 48ч."""
     try:
         # 400 свечей по 1м с запасом покрывают 5-часовой интервал между вызовами cron (300 мин)
-        candles = await client.get_candles(pair, 60, 400)
+        # ИСПОЛЬЗУЕМ НОВЫЙ МЕТОД candles() С ТАЙМАУТОМ 10 СЕК, ЧТОБЫ НЕ ВИСНУТЬ НА 30 СЕК
+        candles = await asyncio.wait_for(client.candles(pair, 60, count=400), timeout=10.0)
+        
         if not candles or len(candles) < 30:
             return 0, 0, 0
 
@@ -228,6 +230,9 @@ async def download_pair_from_pocketoption(client, pair: str, window_hours: float
         csv_path = target_dir / f"{pair}.csv"
         added, total, pruned = merge_and_prune_candles(csv_path, candles, window_hours=window_hours)
         return added, total, pruned
+    except asyncio.TimeoutError:
+        print(f"⏳ {pair}: Таймаут 10 сек (API не ответило вовремя) - пропускаем")
+        return 0, 0, 0
     except Exception as e:
         print(f"❌ {pair}: ошибка загрузки: {e}")
         return 0, 0, 0
