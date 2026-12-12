@@ -807,7 +807,7 @@ class Trader:
                         logger.info(f"   ⚡ Сигнал подтвержден на текущей паре {current_pair} -> {target_signal} @ {target_price}")
                     else:
                         # 2. На текущей паре NO_SIGNAL — НЕ ЖДЕМ, сразу запускаем параллельный поиск по остальным парам батчами по 3!
-                        other_pairs = [p for p in self.state.pairs if p != current_pair]
+                        other_pairs = [p for p in self.state.pairs if p != current_pair and not self.state.is_bad_pair(p)]
                         logger.info(
                             f"   ⏸ На {current_pair} нет сигнала — мгновенный параллельный поиск догона "
                             f"по остальным {len(other_pairs)} парам (батчами по 3)..."

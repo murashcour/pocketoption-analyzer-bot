@@ -754,10 +754,19 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
         step_num = series_trades + 1
         cur_series = state.total_series + 1
 
-        expected_bet = round(_start_bet * (_mult ** (cur_step - 1)), 2)
-        if abs(cur_bet - expected_bet) > 0.05:
-            cur_bet = expected_bet
+        _reset_bet_after = int(CFG.get("reset_bet_after_losses", 6))
+        if cur_step > _reset_bet_after:
+            cur_bet = _start_bet
             state.adaptive_bet = cur_bet
+            logger.info(
+                f"   🛡 [ЗАЩИТА СТАВКИ] Шаг серии {cur_step} > {_reset_bet_after} — ставка сброшена к базе ${_start_bet:.2f} "
+                f"(попытка {cur_step}/{_max_steps}, PnL серии: ${series_pnl:+.2f})"
+            )
+        else:
+            expected_bet = round(_start_bet * (_mult ** (cur_step - 1)), 2)
+            if abs(cur_bet - expected_bet) > 0.05:
+                cur_bet = expected_bet
+                state.adaptive_bet = cur_bet
 
         direction_str = "ВВЕРХ ⬆️ (CALL)" if signal == "CALL" else "ВНИЗ ⬇️ (PUT)"
         logger.info(
@@ -842,7 +851,10 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
 
                 old_step = state.adaptive_step
                 state.adaptive_step = max(1, state.adaptive_step - 1)
-                state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
+                if state.adaptive_step > _reset_bet_after:
+                    state.adaptive_bet = _start_bet
+                else:
+                    state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
                 logger.info(
                     f"✅ [ADAPTIVE] WIN (+${win_profit:.2f}) | Откат стека: {old_step} → {state.adaptive_step} | "
                     f"След. ставка: ${state.adaptive_bet:.2f} | Серия PnL: ${state.adaptive_series_pnl:+.2f}"
@@ -856,6 +868,29 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             old_step = state.adaptive_step
             state.adaptive_step += 1
 
+            if state is not None:
+                state.pair_consecutive_losses[pair] = state.pair_consecutive_losses.get(pair, 0) + 1
+                state.global_consecutive_losses += 1
+                p_losses = state.pair_consecutive_losses[pair]
+                g_losses = state.global_consecutive_losses
+
+                if p_losses >= 2:
+                    logger.warning(f"⚠️ [РОТАЦИЯ] На паре {pair} получено {p_losses} минуса подряд! Принудительная смена пары перед следующим шагом.")
+                    state.pair_consecutive_losses[pair] = 0
+                    state.mark_bad_pair(pair, minutes=10)
+                    state.change_pair(reason=f"2 минуса подряд на {pair}")
+
+                max_consec = int(CFG.get("pause_after_consecutive_losses", 4))
+                p_min = float(CFG.get("pause_duration_minutes", 30))
+                if max_consec > 0 and g_losses >= max_consec:
+                    p_sec = int(p_min * 60)
+                    logger.critical(f"\n🛑 CRITICAL: {g_losses} УБЫТКОВ ПОДРЯД (GLOBAL) — ПАУЗА НА {p_min:.0f} МИНУТ ({p_sec} сек)...")
+                    state.global_consecutive_losses = 0
+                    if stopper and hasattr(stopper, "sleep"):
+                        await stopper.sleep(p_sec)
+                    else:
+                        await asyncio.sleep(p_sec)
+
             if state.adaptive_step > _max_steps:
                 logger.warning(
                     f"💀 [ADAPTIVE] СТЕК ПРЕВЫСИЛ {_max_steps} ШАГОВ! СЕРИЯ ПРОИГРАНА. "
@@ -867,7 +902,10 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 state.adaptive_series_trades = 0
                 return False
             else:
-                state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
+                if state.adaptive_step > _reset_bet_after:
+                    state.adaptive_bet = _start_bet
+                else:
+                    state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
                 logger.info(
                     f"❌ [ADAPTIVE] LOSS (-${loss_amount:.2f}) | Подъём стека: {old_step} → {state.adaptive_step} | "
                     f"След. ставка: ${state.adaptive_bet:.2f} | Серия PnL: ${state.adaptive_series_pnl:+.2f}"

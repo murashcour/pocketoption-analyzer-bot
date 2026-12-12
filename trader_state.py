@@ -72,6 +72,8 @@ class TraderState:
         self.adaptive_bet: float = float(CFG.get("geometric_start_bet", 1.0))
         self.adaptive_series_pnl: float = 0.0
         self.adaptive_series_trades: int = 0
+        self.pair_consecutive_losses: dict = {}
+        self.global_consecutive_losses: int = 0
 
     # =====================================================================
     # [Arena.ai Agent / Патч: Защита от сбоев]

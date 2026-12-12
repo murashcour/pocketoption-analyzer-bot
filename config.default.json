@@ -203,5 +203,8 @@
   "flip_core_reentry_max_dist_atr": 0.8,
   "flip_core_timeframe": 60,
   "adaptive_expiration_min": 30,
-  "adaptive_expiration_max": 120
+  "adaptive_expiration_max": 120,
+  "pause_after_consecutive_losses": 4,
+  "pause_duration_minutes": 30,
+  "reset_bet_after_losses": 6
 }
