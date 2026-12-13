@@ -242,6 +242,11 @@ def get_combined_hud_data() -> Dict[str, Any]:
 
     # Instant balance from analyzer_bot.log
     log_balance = extract_latest_balance_from_log(200)
+    
+    # [Arena Patch] Проверка устаревания данных
+    hud_age_sec = 0
+    if HUD_FILE.exists():
+        hud_age_sec = int(time.time() - HUD_FILE.stat().st_mtime)
     reported_balance = hud.get("balance", 0.0)
     active_balance = log_balance if log_balance is not None else reported_balance
 
@@ -257,6 +262,7 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "is_stopped": stopped,
         "bot_pid": bot_pid,
         "timestamp_msk": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "hud_age_sec": hud_age_sec,
         "balance": round(active_balance, 2),
         "balance_source": "log" if (log_balance is not None and log_balance != reported_balance) else "hud",
         "start_balance": round(start_balance, 2),
@@ -378,6 +384,7 @@ async def handle_bot_control(request: web.Request) -> web.Response:
         if screen_avail:
             cmd = f"screen -dmS bot bash -c 'cd {BASE_DIR} && {py_exec} analyzer_bot.py; exec bash'"
             subprocess.run(cmd, shell=True)
+            subprocess.run("screen -S bot -p 0 -X stuff $'\\n'", shell=True)
         else:
             with open(BOT_LOG_FILE, "a", encoding="utf-8") as out:
                 subprocess.Popen([py_exec, "analyzer_bot.py"], cwd=str(BASE_DIR),
@@ -413,6 +420,7 @@ async def handle_bot_control(request: web.Request) -> web.Response:
         if screen_avail:
             cmd = f"screen -dmS bot bash -c 'cd {BASE_DIR} && {py_exec} analyzer_bot.py; exec bash'"
             subprocess.run(cmd, shell=True)
+            subprocess.run("screen -S bot -p 0 -X stuff $'\\n'", shell=True)
         else:
             with open(BOT_LOG_FILE, "a", encoding="utf-8") as out:
                 subprocess.Popen([py_exec, "analyzer_bot.py"], cwd=str(BASE_DIR),
@@ -790,6 +798,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <span id="bal-source" style="font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #21262d;">log</span>
         </div>
         <div id="val-balance" class="card-val">$0.00</div>
+        <div id="val-hud-age" style="font-size: 11px; color: #8b949e; margin-top: 4px;">Данные: —</div>
         <div id="val-pnl" class="card-sub">PnL: +$0.00 (+0.0%)</div>
       </div>
       <div class="card">
@@ -1046,6 +1055,15 @@ INDEX_HTML = """<!DOCTYPE html>
       document.getElementById('msk-clock').innerText = d.timestamp_msk + ' МСК';
 
       document.getElementById('val-balance').innerText = '$' + d.balance.toFixed(2);
+            
+            const ageEl = document.getElementById('val-hud-age');
+            if (d.hud_age_sec > 60) {
+                ageEl.innerText = `⚠️ Данные устарели (${d.hud_age_sec} сек)`;
+                ageEl.style.color = '#f85149';
+            } else {
+                ageEl.innerText = `Обновлено: ${d.hud_age_sec} сек назад`;
+                ageEl.style.color = '#3fb950';
+            }
       document.getElementById('bal-source').innerText = d.balance_source === 'log' ? '⚡ log (realtime)' : 'hud.json';
       
       const pnlEl = document.getElementById('val-pnl');
