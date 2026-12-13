@@ -384,7 +384,7 @@ async def handle_bot_control(request: web.Request) -> web.Response:
         if screen_avail:
             cmd = f"screen -dmS bot bash -c 'cd {BASE_DIR} && {py_exec} analyzer_bot.py; exec bash'"
             subprocess.run(cmd, shell=True)
-            await asyncio.sleep(5)
+            await asyncio.sleep(12)
             subprocess.run("screen -S bot -p 0 -X stuff $'\\n'", shell=True)
         else:
             with open(BOT_LOG_FILE, "a", encoding="utf-8") as out:
@@ -421,7 +421,7 @@ async def handle_bot_control(request: web.Request) -> web.Response:
         if screen_avail:
             cmd = f"screen -dmS bot bash -c 'cd {BASE_DIR} && {py_exec} analyzer_bot.py; exec bash'"
             subprocess.run(cmd, shell=True)
-            await asyncio.sleep(5)
+            await asyncio.sleep(12)
             subprocess.run("screen -S bot -p 0 -X stuff $'\\n'", shell=True)
         else:
             with open(BOT_LOG_FILE, "a", encoding="utf-8") as out:
