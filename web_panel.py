@@ -1276,7 +1276,7 @@ INDEX_HTML = """<!DOCTYPE html>
     fetchHUD();
     if (activeTab === 'logs') fetchBotLogs();
     if (activeTab === 'manual') { fetchManualStatus(); fetchManualLogs(); }
-  }, 2500);
+  }, 15000);
 
   // Initial load
   fetchHUD();
