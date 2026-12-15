@@ -210,6 +210,37 @@ def load_json_safe(path: Path) -> dict:
 # RU: Сбор полных метрик бота (hud.json + instant log balance + control state).
 # EN: Aggregate full bot metrics combining hud.json, log regex balance & flags.
 # =====================================================================
+
+def parse_manual_signal_from_log(max_lines: int = 400) -> Optional[dict]:
+    """Парсит последний сигнал из analyzer_manual.log (пара, CALL/PUT, цена, payout, WR/EV)."""
+    lines = read_file_tail(MANUAL_LOG_FILE, max_lines)
+    if not lines:
+        return None
+    text = "".join(lines)
+
+    matches = list(re.finditer(r'([A-Z0-9]+/[A-Z0-9]+_otc)\s*\(Payout:\s*(\d+)%\)', text))
+    if not matches:
+        return None
+
+    last = matches[-1]
+    block = text[last.start(): last.start() + 2000]
+    pair = last.group(1)
+    payout = int(last.group(2))
+
+    dir_m = re.search(r'\b(CALL|PUT)\b', block)
+    price_m = re.search(r'\b(\d+\.\d{4,6})\b', block)
+    wr_m = re.search(r'WR\s*([\d.]+)%\s*\|\s*EV\s*([+-]?[\d.]+)%', block)
+
+    return {
+        "pair": pair,
+        "payout": payout,
+        "direction": dir_m.group(1) if dir_m else None,
+        "price": price_m.group(1) if price_m else None,
+        "wr": wr_m.group(1) if wr_m else None,
+        "ev": wr_m.group(2) if wr_m else None,
+    }
+
+
 def get_combined_hud_data() -> Dict[str, Any]:
     hud = load_json_safe(HUD_FILE)
     cfg = load_json_safe(CONFIG_FILE)
@@ -468,7 +499,8 @@ async def handle_manual_status(request: web.Request) -> web.Response:
     return web.json_response({
         "is_running": pid is not None,
         "pid": pid,
-        "hud": manual_hud
+        "hud": manual_hud,
+        "signal": parse_manual_signal_from_log()
     })
 
 
@@ -1014,6 +1046,10 @@ INDEX_HTML = """<!DOCTYPE html>
 
   <!-- TAB 4: MANUAL ANALYZER -->
   <div id="tab-manual" class="tab-content">
+    <div id="manual-signal-card" style="margin-bottom:16px; padding:14px; border-radius:8px; border:1px solid var(--border); background:#0b0e14;">
+      <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Последний найденный сигнал (из analyzer_manual.log)</div>
+      <div id="manual-signal-text" style="font-size:20px; font-weight:700; margin-top:6px;">—</div>
+    </div>
     <div class="grid-2">
       <div class="card">
         <div class="card-title">Управление analyzer_manual.py</div>
@@ -1288,6 +1324,15 @@ INDEX_HTML = """<!DOCTYPE html>
     try {
       const res = await fetch('/api/manual/status');
       const d = await res.json();
+      const sigEl = document.getElementById('manual-signal-text');
+      if (sigEl) {
+        if (d.signal && d.signal.pair) {
+          const dirColor = d.signal.direction === 'CALL' ? '#3fb950' : '#f85149';
+          sigEl.innerHTML = `<span style="color:${dirColor};font-weight:700;">${d.signal.direction || '?'}</span> ${d.signal.pair} @ ${d.signal.price || '?'} <span style="font-size:12px;color:#8b949e;">(payout ${d.signal.payout || '?'}%, WR ${d.signal.wr || '—'}%, EV ${d.signal.ev || '—'}%)</span>`;
+        } else {
+          sigEl.innerText = 'Сигналов пока нет (ожидание...)';
+        }
+      }
       const badge = document.getElementById('manual-status-badge');
       if (d.is_running) {
         badge.innerText = `🟢 Запущен (PID: ${d.pid})`;
