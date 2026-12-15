@@ -254,6 +254,24 @@ def get_combined_hud_data() -> Dict[str, Any]:
     pnl = round(active_balance - start_balance, 2) if active_balance > 0 else hud.get("pnl", 0.0)
     pnl_pct = round((pnl / start_balance * 100.0), 2) if start_balance > 0 else 0.0
 
+    # --- Autostop calculation ---
+    ref_balance = hud.get("ref_balance", start_balance)
+    dd_mode = cfg.get("drawdown_mode", "percent")
+    if dd_mode == "percent":
+        dd_pct = float(cfg.get("max_drawdown_percent", 30))
+        dd_threshold = ref_balance * (1 - dd_pct / 100.0)
+        dd_str = f"{dd_threshold:.2f}$ ({dd_pct}% от {ref_balance:.2f}$)"
+    else:
+        start_bet = float(cfg.get("geometric_start_bet", 1.0))
+        mult = float(cfg.get("adaptive_multiplier", 1.3))
+        steps = int(cfg.get("adaptive_max_steps", 13))
+        total_risk = sum(round(start_bet * (mult ** i), 2) for i in range(steps))
+        buffer_pct = float(cfg.get("drawdown_buffer_percent", 30))
+        limit = total_risk * (1 + buffer_pct / 100.0)
+        dd_threshold = max(0.0, ref_balance - limit)
+        dd_str = f"{dd_threshold:.2f}$ (риск {total_risk:.2f}$ + {buffer_pct}%)"
+    dd_triggered = active_balance <= dd_threshold
+
     return {
         "status": state_str,
         "status_badge": state_badge,
@@ -291,6 +309,9 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "reset_bet_after_losses_limit": cfg.get("reset_bet_after_losses", 6),
         "pause_duration_minutes": cfg.get("pause_duration_minutes", 30),
         "wins_by_attempt": hud.get("wins_by_attempt", {}),
+        "drawdown_mode": dd_mode,
+        "autostop_threshold_str": dd_str,
+        "autostop_triggered_now": dd_triggered,
         "work_hours_enabled": work_on,
         "work_hours": work_h,
         "in_work_hours": in_h,
@@ -855,6 +876,29 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- Autostop / Drawdown Card -->
+      <div class="card">
+        <div class="card-title">🛑 Просадка и автостоп</div>
+        <table>
+          <tr>
+            <td>Режим просадки:</td>
+            <td id="tbl-dd-mode">—</td>
+          </tr>
+          <tr>
+            <td>Текущая просадка:</td>
+            <td id="tbl-dd-current">—</td>
+          </tr>
+          <tr>
+            <td>Порог автостопа:</td>
+            <td id="tbl-dd-threshold">—</td>
+          </tr>
+          <tr>
+            <td>Статус:</td>
+            <td id="tbl-dd-status">—</td>
+          </tr>
+        </table>
+      </div>
+
       <!-- Reference & Capital Card -->
       <div class="card">
         <div class="card-title">📈 Капитал & Базовые уровни</div>
@@ -874,6 +918,20 @@ INDEX_HTML = """<!DOCTYPE html>
           <tr>
             <td>PID процесса бота:</td>
             <td id="tbl-bot-pid">—</td>
+
+      // Autostop info
+      document.getElementById('tbl-dd-mode').innerText = d.drawdown_mode || '—';
+      const ddPct = d.pnl_pct || 0;
+      document.getElementById('tbl-dd-current').innerText = `${ddPct.toFixed(1)}% (${d.pnl >= 0 ? '+' : ''}$${d.pnl.toFixed(2)})`;
+      document.getElementById('tbl-dd-threshold').innerText = d.autostop_threshold_str || '—';
+      const ddStatus = document.getElementById('tbl-dd-status');
+      if (d.autostop_triggered_now) {
+          ddStatus.innerText = '⚠️ Порог достигнут (сработает при старте новой серии)';
+          ddStatus.style.color = '#f85149';
+      } else {
+          ddStatus.innerText = '✅ В пределах нормы';
+          ddStatus.style.color = '#3fb950';
+      }
           </tr>
         </table>
       </div>
