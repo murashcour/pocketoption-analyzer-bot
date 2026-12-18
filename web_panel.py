@@ -315,7 +315,7 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "balance": round(active_balance, 2),
         "balance_source": "log" if (log_balance is not None and log_balance != reported_balance) else "hud",
         "start_balance": round(start_balance, 2),
-        "ref_balance": hud.get("ref_balance", start_balance),
+        "ref_balance": hud.get("ref_balance") or start_balance,
         "pnl": pnl,
         "pnl_pct": pnl_pct,
         "wr_series": hud.get("wr_series", 0.0),
