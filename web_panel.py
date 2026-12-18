@@ -279,7 +279,14 @@ def get_combined_hud_data() -> Dict[str, Any]:
     if HUD_FILE.exists():
         hud_age_sec = int(time.time() - HUD_FILE.stat().st_mtime)
     reported_balance = hud.get("balance", 0.0)
-    active_balance = log_balance if log_balance is not None else reported_balance
+    # Приоритет: свежий hud.json (обновляется ботом каждые ~5 сек) → fallback на лог
+    hud_fresh = (hud_age_sec is not None and hud_age_sec <= 60)
+    if hud_fresh and reported_balance and reported_balance > 0:
+        active_balance = reported_balance
+    elif log_balance is not None:
+        active_balance = log_balance
+    else:
+        active_balance = reported_balance
 
     start_balance = hud.get("start_balance", cfg.get("min_balance_for_percent", 100.0))
     pnl = round(active_balance - start_balance, 2) if active_balance > 0 else hud.get("pnl", 0.0)
@@ -313,7 +320,7 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "timestamp_msk": now.strftime("%Y-%m-%d %H:%M:%S"),
         "hud_age_sec": hud_age_sec,
         "balance": round(active_balance, 2),
-        "balance_source": "log" if (log_balance is not None and log_balance != reported_balance) else "hud",
+        "balance_source": "hud" if (hud_age_sec is not None and hud_age_sec <= 60 and reported_balance and reported_balance > 0) else ("log" if log_balance is not None else "hud"),
         "start_balance": round(start_balance, 2),
         "ref_balance": hud.get("ref_balance") or start_balance,
         "pnl": pnl,
