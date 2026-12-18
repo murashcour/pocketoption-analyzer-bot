@@ -950,20 +950,6 @@ INDEX_HTML = """<!DOCTYPE html>
           <tr>
             <td>PID процесса бота:</td>
             <td id="tbl-bot-pid">—</td>
-
-      // Autostop info
-      document.getElementById('tbl-dd-mode').innerText = d.drawdown_mode || '—';
-      const ddPct = d.pnl_pct || 0;
-      document.getElementById('tbl-dd-current').innerText = `${ddPct.toFixed(1)}% (${d.pnl >= 0 ? '+' : ''}$${d.pnl.toFixed(2)})`;
-      document.getElementById('tbl-dd-threshold').innerText = d.autostop_threshold_str || '—';
-      const ddStatus = document.getElementById('tbl-dd-status');
-      if (d.autostop_triggered_now) {
-          ddStatus.innerText = '⚠️ Порог достигнут (сработает при старте новой серии)';
-          ddStatus.style.color = '#f85149';
-      } else {
-          ddStatus.innerText = '✅ В пределах нормы';
-          ddStatus.style.color = '#3fb950';
-      }
           </tr>
         </table>
       </div>
@@ -1196,6 +1182,19 @@ INDEX_HTML = """<!DOCTYPE html>
       document.getElementById('tbl-start-bal').innerText = '$' + d.start_balance.toFixed(2);
       document.getElementById('tbl-ref-bal').innerText = '$' + d.ref_balance.toFixed(2);
       document.getElementById('tbl-bot-pid').innerText = d.bot_pid ? `${d.bot_pid} (жив)` : 'не запущен';
+      // Autostop info
+      document.getElementById('tbl-dd-mode').innerText = d.drawdown_mode || '—';
+      const ddPct = d.pnl_pct || 0;
+      document.getElementById('tbl-dd-current').innerText = `${ddPct.toFixed(1)}% (${d.pnl >= 0 ? '+' : ''}$${d.pnl.toFixed(2)})`;
+      document.getElementById('tbl-dd-threshold').innerText = d.autostop_threshold_str || '—';
+      const ddStatus = document.getElementById('tbl-dd-status');
+      if (d.autostop_triggered_now) {
+          ddStatus.innerText = '⚠️ Порог достигнут (сработает при старте новой серии)';
+          ddStatus.style.color = '#f85149';
+      } else {
+          ddStatus.innerText = '✅ В пределах нормы';
+          ddStatus.style.color = '#3fb950';
+      }
 
       // Attempts container
       renderAttempts(d.wins_by_attempt || {});
