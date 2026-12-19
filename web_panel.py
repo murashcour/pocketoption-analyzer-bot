@@ -36,6 +36,7 @@ CONFIG_FILE = BASE_DIR / "config.json"
 CONFIG_BAK = BASE_DIR / "config.json.bak"
 HUD_FILE = BASE_DIR / "hud.json"
 HUD_MANUAL_FILE = BASE_DIR / "hud_manual.json"
+MANUAL_ACTION_FILE = BASE_DIR / "manual_action.txt"
 BOT_LOG_FILE = BASE_DIR / "analyzer_bot.log"
 MANUAL_LOG_FILE = BASE_DIR / "analyzer_manual.log"
 PAUSE_FLAG = BASE_DIR / "pause.flag"
@@ -752,11 +753,64 @@ async def handle_manual_status(request: web.Request) -> web.Response:
     """RU: Статус ручного анализатора и чтение hud_manual.json."""
     pid = get_process_pid("analyzer_manual.py")
     manual_hud = load_json_safe(HUD_MANUAL_FILE)
+    if not isinstance(manual_hud, dict):
+        manual_hud = {}
+
+    # RU: Гарантируем заполнение стратегии даже при первичном запуске или перезаписи hud_manual.json
+    strat = manual_hud.get("strategy")
+    if not strat:
+        title = str(manual_hud.get("title", ""))
+        if "[" in title and "]" in title:
+            strat = title.split("[", 1)[1].split("]", 1)[0].strip()
+
+    if not strat or strat == "—":
+        cfg = load_json_safe(CONFIG_FILE)
+        strat = cfg.get("strategy_mode", cfg.get("strategy", "SR_CCI"))
+
+    manual_hud["strategy"] = strat
+
     return web.json_response({
         "is_running": pid is not None,
         "pid": pid,
         "hud": manual_hud
     })
+
+
+async def handle_manual_action(request: web.Request) -> web.Response:
+    """RU: Отправка действия (+, -, 0, q) в ручной анализатор."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    action = str(body.get("action", "")).strip().lower()
+    canonical = None
+    label = ""
+
+    if action in ("+", "1", "w", "win", "плюс"):
+        canonical = "+"
+        label = "WIN (+)"
+    elif action in ("-", "2", "l", "loss", "минус"):
+        canonical = "-"
+        label = "LOSS (-)"
+    elif action in ("0", "s", "skip", "пропуск", "возврат", "ничья"):
+        canonical = "0"
+        label = "Возврат / Пропуск (0)"
+    elif action in ("q", "quit", "exit", "выход"):
+        canonical = "q"
+        label = "Выход (q)"
+    else:
+        return web.json_response({"success": False, "message": f"Неизвестная команда: '{action}'"}, status=400)
+
+    try:
+        MANUAL_ACTION_FILE.write_text(canonical, encoding="utf-8")
+        return web.json_response({
+            "success": True,
+            "action": canonical,
+            "message": f"Команда {label} успешно отправлена"
+        })
+    except Exception as e:
+        return web.json_response({"success": False, "message": f"Ошибка отправки команды: {e}"}, status=500)
 
 
 async def handle_manual_start(request: web.Request) -> web.Response:
@@ -1391,6 +1445,39 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Карточка ручного ввода результата сделки (+, -, возврат, пропуск, выход) -->
+    <div class="card" style="margin-top: 16px; border: 1px solid #30363d; background: #161b22;">
+      <div class="card-title" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+        <span style="display: flex; align-items: center; gap: 8px;">
+          <span>🎮 Ввод результата сделки</span>
+          <span id="manual-deal-indicator" class="status-badge" style="font-size: 11px; padding: 2px 8px; background: #21262d; color: var(--text-dim);">Готов к вводу</span>
+        </span>
+        <span style="font-size: 11px; color: var(--text-dim);">Дублирует ввод в терминале (+, -, 0, q)</span>
+      </div>
+
+      <div id="manual-deal-banner" style="display: none; background: #0d1117; border: 1px solid #388bfd; border-radius: 6px; padding: 10px 14px; margin-bottom: 12px; font-size: 13px;">
+        <!-- Динамическая информация об активном сигнале: Пара, Направление, Экспирация, Ставка -->
+      </div>
+
+      <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+        <button class="btn btn-green" style="font-size: 14px; padding: 8px 20px; font-weight: 600;" onclick="sendManualAction('+')">
+          ➕ WIN (+)
+        </button>
+        <button class="btn btn-red" style="font-size: 14px; padding: 8px 20px; font-weight: 600;" onclick="sendManualAction('-')">
+          ➖ LOSS (-)
+        </button>
+        <button class="btn btn-yellow" style="font-size: 14px; padding: 8px 18px; font-weight: 600;" onclick="sendManualAction('0')">
+          ⚪ Возврат (0)
+        </button>
+        <button class="btn" style="font-size: 14px; padding: 8px 18px; font-weight: 600; background: #21262d; border-color: #30363d;" onclick="sendManualAction('0')">
+          ⏭ Пропуск (0)
+        </button>
+        <button class="btn" style="font-size: 14px; padding: 8px 18px; font-weight: 600; background: #30363d; border-color: #484f58; color: #ff7b72;" onclick="sendManualAction('q')">
+          ⏹ Выход (q)
+        </button>
+      </div>
+    </div>
+
     <div class="card" style="margin-top: 16px;">
       <div class="card-title">
         <span>Терминал ручного анализатора (analyzer_manual.log)</span>
@@ -1764,13 +1851,56 @@ INDEX_HTML = """<!DOCTYPE html>
       }
 
       if (d.hud) {
-        document.getElementById('m-val-strat').innerText = d.hud.strategy || d.hud.title || '—';
+        const strat = d.hud.strategy || 'FlipCore';
+        document.getElementById('m-val-strat').innerHTML = `<span style="background: rgba(56, 139, 253, 0.15); color: #58a6ff; font-weight: 600; padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(56, 139, 253, 0.3);">${strat}</span>`;
         document.getElementById('m-val-step').innerText = `Шаг ${d.hud.adaptive_step || 1} ($${(d.hud.adaptive_bet || 1.0).toFixed(2)})`;
         document.getElementById('m-val-pnl').innerText = `$${(d.hud.pnl || 0.0).toFixed(2)}`;
         document.getElementById('m-val-counts').innerText = `${d.hud.win_trades || 0}W / ${d.hud.loss_trades || 0}L`;
+
+        const indicator = document.getElementById('manual-deal-indicator');
+        const banner = document.getElementById('manual-deal-banner');
+        if (d.hud.waiting_outcome && d.hud.last_deal_pair) {
+          indicator.innerText = '⏳ Ожидание результата';
+          indicator.className = 'status-badge text-yellow';
+          const isCall = (d.hud.last_deal_signal || '').toUpperCase() === 'CALL';
+          const dirHtml = isCall
+            ? '<span style="color:#3fb950; font-weight:bold;">🟢 ВВЕРХ (CALL)</span>'
+            : '<span style="color:#f85149; font-weight:bold;">🔴 ВНИЗ (PUT)</span>';
+          banner.style.display = 'block';
+          banner.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">` +
+            `<span>📍 Пара: <strong style="color:#58a6ff;">${d.hud.last_deal_pair}</strong></span>` +
+            `<span>🎯 Сигнал: ${dirHtml}</span>` +
+            `<span>⏱ Экспирация: <strong style="color:#e3b341;">${d.hud.last_deal_expiration || 60} сек</strong></span>` +
+            `<span>💵 Ставка: <strong>$${(d.hud.adaptive_bet || 1.0).toFixed(2)}</strong></span>` +
+            `</div>`;
+        } else {
+          indicator.innerText = 'Готов к вводу';
+          indicator.className = 'status-badge';
+          banner.style.display = 'none';
+        }
       }
     } catch (e) {
       console.warn("Manual status error:", e);
+    }
+  }
+
+  async function sendManualAction(action) {
+    try {
+      const res = await fetch('/api/manual/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: action })
+      });
+      const d = await res.json();
+      if (d.success) {
+        showToast(d.message || `Команда '${action}' отправлена`);
+        setTimeout(fetchManualLogs, 400);
+        setTimeout(fetchManualStatus, 400);
+      } else {
+        showToast(d.message || 'Ошибка отправки', true);
+      }
+    } catch (e) {
+      showToast('Ошибка сети при отправке команды: ' + e, true);
     }
   }
 
@@ -1858,6 +1988,7 @@ def make_app() -> web.Application:
     app.router.add_post("/api/manual/start", handle_manual_start)
     app.router.add_post("/api/manual/stop", handle_manual_stop)
     app.router.add_get("/api/manual/logs", handle_manual_logs)
+    app.router.add_post("/api/manual/action", handle_manual_action)
     return app
 
 

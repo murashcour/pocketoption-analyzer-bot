@@ -72,6 +72,7 @@ SR_CCI_STATS = Path(BASE_DIR) / "pair_stats_sr_cci.json"
 FLIP_CORE_STATS = Path(BASE_DIR) / "pair_stats_flip_core.json"
 PAYOUT_CACHE = Path(BASE_DIR) / "pair_payouts.json"
 HUD_MANUAL_JSON = Path(BASE_DIR) / "hud_manual.json"
+MANUAL_ACTION_FILE = Path(BASE_DIR) / "manual_action.txt"
 SSID_FILE = os.path.expanduser("~/.po_ssid")
 PAYOUT_TTL = 600
 
@@ -134,8 +135,18 @@ class ManualTraderState:
 
         # Настройки ручной торговли
         self.deal_duration_sec = int(cfg.get("manual_deal_duration_sec", cfg.get("expiration", 60)))
-        self.strategy_mode = cfg.get("strategy_mode", "SR_CCI")  # SR_CCI, Classic, FlipCore, ALL
+        self.strategy_mode = cfg.get("strategy_mode") or cfg.get("strategy") or "SR_CCI"
         self.min_payout = float(cfg.get("payout_min_otc", 80.0))
+
+        # Данные по последней сделке для HUD
+        self.last_deal_info: Dict[str, Any] = {
+            "pair": "",
+            "signal": "",
+            "signal_text": "",
+            "expiration_sec": self.deal_duration_sec,
+            "waiting_outcome": False,
+        }
+        self.write_hud()
 
     def get_bet(self) -> float:
         """RU: Текущая ставка по лестнице. / EN: Current recommended bet for step."""
@@ -240,6 +251,11 @@ class ManualTraderState:
             "adaptive_series_pnl": round(self.series_pnl, 2),
             "deal_duration_sec": self.deal_duration_sec,
             "wins_by_attempt": {str(k): v for k, v in self.wins_by_attempt.items()},
+            "last_deal_pair": getattr(self, "last_deal_info", {}).get("pair", ""),
+            "last_deal_signal": getattr(self, "last_deal_info", {}).get("signal", ""),
+            "last_deal_signal_text": getattr(self, "last_deal_info", {}).get("signal_text", ""),
+            "last_deal_expiration": getattr(self, "last_deal_info", {}).get("expiration_sec", self.deal_duration_sec),
+            "waiting_outcome": getattr(self, "last_deal_info", {}).get("waiting_outcome", False),
         }
         try:
             HUD_MANUAL_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -385,20 +401,62 @@ def line_box(content: str, width: int = 56) -> str:
 
 
 # =====================================================================
-# [Arena.ai Agent / Таймер экспирации и пауза после сигнала]
-# RU: Таймер ожидания завершения сделки с возможностью досрочного ввода (Enter).
-# EN: Live expiration countdown timer with optional instant Enter bypass.
+# [Arena.ai Agent / Взаимодействие с Web-панелью и таймер экспирации]
+# RU: Проверка команд из Web-панели (manual_action.txt) и обратный отсчет сделки.
+# EN: Live IPC handler for Web Panel commands and deal expiration countdown.
 # =====================================================================
-def wait_expiration_countdown(duration_sec: int) -> bool:
+def check_manual_action_file() -> Optional[str]:
     """
-    RU: Обратный отсчет экспирации. Нажатие Enter завершает ожидание досрочно.
-    EN: Expiration countdown. Pressing Enter bypasses wait timer immediately.
+    RU: Проверка наличия файла manual_action.txt (команда из Web-панели).
+    EN: Check for manual_action.txt presence (command from Web Panel).
+    """
+    if MANUAL_ACTION_FILE.exists():
+        try:
+            cmd = MANUAL_ACTION_FILE.read_text(encoding="utf-8").strip().lower()
+            MANUAL_ACTION_FILE.unlink(missing_ok=True)
+            if cmd:
+                return cmd
+        except Exception:
+            pass
+    return None
+
+
+def extract_active_signal(
+    results: Dict[str, Tuple[Optional[str], Optional[float], str]],
+    primary_strategy: str = "SR_CCI"
+) -> str:
+    """
+    RU: Извлечение активного направления сигнала (CALL или PUT) для карточки и таймера.
+    EN: Extract active signal direction (CALL or PUT) for outcome card and countdown.
+    """
+    if primary_strategy in results and results[primary_strategy][0] in ("CALL", "PUT"):
+        return results[primary_strategy][0]
+    for strat, (s, p, r) in results.items():
+        if s in ("CALL", "PUT"):
+            return s
+    return "CALL"
+
+
+def wait_expiration_countdown(duration_sec: int, pair: str = "", signal: str = "") -> bool:
+    """
+    RU: Обратный отсчет экспирации. Нажатие Enter или отправка действия из Web-панели завершает ожидание досрочно.
+    EN: Expiration countdown. Bypassed by Enter or Web Panel manual action.
     """
     if duration_sec <= 0:
         return False
 
-    print(f"\n⏳ Ожидание экспирации сделки ({duration_sec} сек)...")
-    print(f"{GRAY}   (Вы можете нажать Enter в любой момент для досрочного ввода результата){RESET}")
+    sig_info = ""
+    if signal:
+        if signal in ("CALL", "ВВЕРХ"):
+            sig_info = f" | {GREEN}{BOLD}🟢 ВВЕРХ (CALL){RESET}"
+        elif signal in ("PUT", "ВНИЗ"):
+            sig_info = f" | {RED}{BOLD}🔴 ВНИЗ (PUT){RESET}"
+        else:
+            sig_info = f" | {YELLOW}{BOLD}{signal}{RESET}"
+
+    pair_info = f" {CYAN}{BOLD}{pair}{RESET}" if pair else ""
+    print(f"\n⏳ Ожидание экспирации сделки{pair_info}{sig_info} ({duration_sec} сек)...")
+    print(f"{GRAY}   (Вы можете нажать Enter или кнопку в Web-панели для досрочного ввода результата){RESET}")
     start = time.time()
 
     while True:
@@ -419,13 +477,25 @@ def wait_expiration_countdown(duration_sec: int) -> bool:
         sys.stdout.write(f"\r   [{bar}] {mins:02d}:{secs:02d} осталось... ")
         sys.stdout.flush()
 
-        # Проверка нажатия Enter без блокировки
-        rlist, _, _ = select.select([sys.stdin], [], [], 0.5)
-        if rlist:
-            sys.stdin.readline()
-            sys.stdout.write(f"\r   ⏩ {YELLOW}Таймер пропущен пользователем.{RESET}                              \n\n")
+        # Проверка команды из Web-панели
+        if MANUAL_ACTION_FILE.exists():
+            sys.stdout.write(f"\r   ⏩ {YELLOW}Команда получена из Web-панели, досрочный переход к результату.{RESET}                  \n\n")
             sys.stdout.flush()
             return True
+
+        # Проверка нажатия Enter без блокировки (только если stdin интерактивен)
+        if sys.stdin.isatty():
+            try:
+                rlist, _, _ = select.select([sys.stdin], [], [], 0.5)
+                if rlist:
+                    sys.stdin.readline()
+                    sys.stdout.write(f"\r   ⏩ {YELLOW}Таймер пропущен пользователем.{RESET}                              \n\n")
+                    sys.stdout.flush()
+                    return True
+            except Exception:
+                time.sleep(0.5)
+        else:
+            time.sleep(0.5)
 
 
 # =====================================================================
@@ -590,28 +660,97 @@ def print_signal_card(
 def prompt_trade_outcome(
     pair: str,
     state: ManualTraderState,
-    payout: float = 92.0
+    payout: float = 92.0,
+    signal: str = "CALL",
+    expiration_sec: int = 60
 ) -> str:
     """
     RU: Блокирующая пауза после сигнала до явного ввода пользователем:
         [+] WIN, [-] LOSS, [0] ПРОПУСК/НИЧЬЯ, [q] ВЫХОД В МЕНЮ.
-    EN: Blocking pause awaiting user's explicit trade outcome response:
-        [+] WIN, [-] LOSS, [0] SKIP/PUSH, [q] QUIT TO MENU.
+        Ярко выделяет пару, направление сделки (ВВЕРХ/ВНИЗ) и время экспирации.
+    EN: Blocking pause awaiting user's trade outcome response (+ / - / 0 / q)
+        with prominently highlighted pair, signal direction (UP/DOWN) and expiration.
     """
+    if signal in ("CALL", "ВВЕРХ"):
+        sig_badge = f"{GREEN}{BOLD}🟢 ВВЕРХ (CALL){RESET}"
+        sig_simple = "ВВЕРХ (CALL)"
+    elif signal in ("PUT", "ВНИЗ"):
+        sig_badge = f"{RED}{BOLD}🔴 ВНИЗ (PUT){RESET}"
+        sig_simple = "ВНИЗ (PUT)"
+    else:
+        sig_badge = f"{YELLOW}{BOLD}{signal}{RESET}"
+        sig_simple = str(signal)
+
+    exp_str = f"{expiration_sec} сек"
+    bet_val = state.get_bet()
+
+    # Записываем в hud_manual.json информацию об активной сделке
+    state.last_deal_info = {
+        "pair": pair,
+        "signal": signal,
+        "signal_text": sig_simple,
+        "expiration_sec": expiration_sec,
+        "waiting_outcome": True,
+        "bet": bet_val,
+        "step": state.cur_step
+    }
+    state.write_hud()
+
     print("=" * 60)
-    print(f"🎬 {BOLD}ОЖИДАНИЕ РЕЗУЛЬТАТА СДЕЛКИ:{RESET} {pair}")
+    print(f"🎬 {BOLD}ОЖИДАНИЕ РЕЗУЛЬТАТА СДЕЛКИ:{RESET}")
+    print(f"   📍 {BOLD}Пара:{RESET}       {CYAN}{BOLD}{pair}{RESET}")
+    print(f"   🎯 {BOLD}Сигнал:{RESET}     {sig_badge}")
+    print(f"   ⏱  {BOLD}Экспирация:{RESET} {YELLOW}{BOLD}{exp_str}{RESET}")
+    print(f"   💵 {BOLD}Ставка:{RESET}     {GREEN}{BOLD}${bet_val:.2f}{RESET} (Шаг {state.cur_step}/{state.max_steps})")
+    print("-" * 60)
     print(f"   [{GREEN}+{RESET}] WIN     — Сделка зашла в плюс (победа)")
     print(f"   [{RED}-{RESET}] LOSS    — Сделка закрылась в минус (поражение)")
     print(f"   [{YELLOW}0{RESET}] ПРОПУСК — Возврат, ничья или сигнал пропущен")
     print(f"   [{GRAY}q{RESET}] ВЫХОД   — Прервать и вернуться в главное меню")
     print("=" * 60)
+    print(f"{BOLD}👉 Введите результат (+, -, 0, q) или нажмите кнопку в Web-панели:{RESET}")
+    sys.stdout.flush()
 
+    stdin_closed = False
     while True:
-        try:
-            ans = input(f"{BOLD}👉 Введите результат (+, -, 0, q): {RESET}").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print("\n⏹ Прервано")
-            return "q"
+        # 1. Проверяем команду из Web-панели (manual_action.txt)
+        web_action = check_manual_action_file()
+        if web_action:
+            ans = web_action
+            print(f"\n👉 [Web-панель] Получен результат: {BOLD}{ans}{RESET}")
+            sys.stdout.flush()
+        else:
+            # 2. Проверяем ввод из терминала (если интерактивный stdin)
+            ans = None
+            if not stdin_closed and sys.stdin.isatty():
+                try:
+                    r, _, _ = select.select([sys.stdin], [], [], 0.3)
+                    if r:
+                        line = sys.stdin.readline()
+                        if not line:
+                            stdin_closed = True
+                        else:
+                            ans = line.strip().lower()
+                except Exception:
+                    stdin_closed = True
+            elif not stdin_closed:
+                try:
+                    r, _, _ = select.select([sys.stdin], [], [], 0.1)
+                    if r:
+                        line = sys.stdin.readline()
+                        if not line:
+                            stdin_closed = True
+                        elif line.strip():
+                            ans = line.strip().lower()
+                except Exception:
+                    stdin_closed = True
+
+            if ans is None:
+                time.sleep(0.2)
+                continue
+
+        # Завершаем ожидание результата в HUD
+        state.last_deal_info["waiting_outcome"] = False
 
         if ans in ("+", "1", "w", "win", "плюс"):
             profit, series_reset = state.on_win(payout)
@@ -619,6 +758,7 @@ def prompt_trade_outcome(
                 print(f"\n🏆 {GREEN}{BOLD}WIN! +${profit:.2f}{RESET} Серия успешно завершена в ПЛЮС! Сброс к Шагу 1.")
             else:
                 print(f"\n✅ {GREEN}WIN! +${profit:.2f}{RESET} Откат на Шаг {state.cur_step} (ставка ${state.get_bet():.2f}, PnL серии: {state.series_pnl:+.2f}$)")
+            sys.stdout.flush()
             return "+"
 
         elif ans in ("-", "2", "l", "loss", "минус"):
@@ -627,19 +767,24 @@ def prompt_trade_outcome(
                 print(f"\n💀 {RED}{BOLD}LOSS! -${loss:.2f}{RESET} Достигнут лимит {state.max_steps} шагов! Сброс к Шагу 1.")
             else:
                 print(f"\n❌ {RED}LOSS! -${loss:.2f}{RESET} Подъем на Шаг {state.cur_step} (следующая ставка ${state.get_bet():.2f}, PnL серии: {state.series_pnl:+.2f}$)")
+            sys.stdout.flush()
             return "-"
 
-        elif ans in ("0", "s", "skip", "пропуск", "ничья"):
+        elif ans in ("0", "s", "skip", "пропуск", "ничья", "возврат"):
             state.on_skip()
             print(f"\n⚪ {YELLOW}ПРОПУСК / ВОЗВРАТ.{RESET} Ставка остаётся прежней: ${state.get_bet():.2f} (Шаг {state.cur_step})")
+            sys.stdout.flush()
             return "0"
 
         elif ans in ("q", "quit", "exit", "выход"):
+            state.write_hud()
             print("\n⏹ Выход в меню")
+            sys.stdout.flush()
             return "q"
 
         else:
             print("⚠️ Неизвестная команда. Введите '+' для WIN, '-' для LOSS, '0' для пропуска или 'q' для выхода.")
+            sys.stdout.flush()
 
 
 # =====================================================================
@@ -753,27 +898,35 @@ async def mode_manual_pair(client, state: ManualTraderState, initial_pair: Optio
         has_signal = any(s in ("CALL", "PUT") for s, _, _ in results.values())
 
         if has_signal:
+            sig = extract_active_signal(results, state.strategy_mode)
+
             # 1. Ждем таймер экспирации (если задан)
-            wait_expiration_countdown(state.deal_duration_sec)
+            wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig)
 
             # 2. Блокирующая пауза до явного указания результата пользователем
-            outcome = prompt_trade_outcome(pair, state, payout)
+            outcome = prompt_trade_outcome(pair, state, payout, signal=sig, expiration_sec=state.deal_duration_sec)
             if outcome == "q":
                 break
 
             print("\nЧто делать дальше?")
-            print(f"   [Enter / r] Повторить анализ на {pair}")
-            print(f"   [n] Выбрать другую пару")
-            print(f"   [q] Выход в главное меню")
-            try:
-                nxt = input("👉 Выбор: ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                break
+            if sys.stdin.isatty():
+                print(f"   [Enter / r] Повторить анализ на {pair}")
+                print(f"   [n] Выбрать другую пару")
+                print(f"   [q] Выход в главное меню")
+                try:
+                    nxt = input("👉 Выбор: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    break
 
-            if nxt == "n":
-                pair = None
-            elif nxt == "q":
-                break
+                if nxt == "n":
+                    pair = None
+                elif nxt == "q":
+                    break
+            else:
+                cmd = check_manual_action_file()
+                if cmd == "q":
+                    break
+                await asyncio.sleep(2)
         else:
             print(f"⏸ {GRAY}Сигнала нет. Выберите действие:{RESET}")
             print(f"   [Enter / r] Перепроверить {pair} на следующей свече")
@@ -845,11 +998,13 @@ async def mode_auto_scanner(client, state: ManualTraderState):
             # Сигнал найден! Выводим полную карточку
             print_signal_card(pair, results, state, payout, state.strategy_mode)
 
+            sig = extract_active_signal(results, state.strategy_mode)
+
             # 1. Запуск обратного отсчета экспирации (1м, 2м, 3м или сколько задано)
-            wait_expiration_countdown(state.deal_duration_sec)
+            wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig)
 
             # 2. Пауза до явного указания результата сделки
-            outcome = prompt_trade_outcome(pair, state, payout)
+            outcome = prompt_trade_outcome(pair, state, payout, signal=sig, expiration_sec=state.deal_duration_sec)
             if outcome == "q":
                 break
 
@@ -857,23 +1012,28 @@ async def mode_auto_scanner(client, state: ManualTraderState):
             # - Если WIN: предлагаем остаться на этой паре или продолжить перебор
             # - Если LOSS: автоматически переходим к следующей паре (ротация!)
             if outcome == "+":
-                print("\nСерия выиграла! Продолжить сканирование?")
-                print("   [Enter / c] Продолжить автоперебор")
-                print("   [s] Остаться на текущей паре")
-                print("   [q] Выход в главное меню")
-                try:
-                    ans = input("👉 Выбор: ").strip().lower()
-                except (EOFError, KeyboardInterrupt):
-                    break
-                if ans == "s":
-                    idx -= 1  # остаемся на этой же паре
-                elif ans == "q":
-                    break
+                print("\nСерия выиграла! Переход к следующей паре сканирования...")
+                if sys.stdin.isatty():
+                    print("   [Enter / c] Продолжить автоперебор")
+                    print("   [s] Остаться на текущей паре")
+                    print("   [q] Выход в главное меню")
+                    try:
+                        r, _, _ = select.select([sys.stdin], [], [], 3.0)
+                        if r:
+                            ans = sys.stdin.readline().strip().lower()
+                            if ans == "s":
+                                idx -= 1  # остаемся на этой же паре
+                            elif ans == "q":
+                                break
+                    except Exception:
+                        pass
+                else:
+                    await asyncio.sleep(1)
             elif outcome == "-":
                 print(f"🔄 Ротация: перехожу к следующей паре (Шаг лестницы: {state.cur_step}, ставка ${state.get_bet():.2f})...\n")
                 await asyncio.sleep(1)
             elif outcome == "0":
-                print("Пропуск. Продолжаю перебор пар...\n")
+                print("Пропуск / возврат. Продолжаю перебор пар...\n")
                 await asyncio.sleep(1)
         else:
             # Краткое уведомление при отсутствии сигнала

@@ -183,6 +183,7 @@ class ManualManager:
             "total_skips": 0,
             "total_pair_changes": 0,
             "wins_by_attempt": {str(k): v for k, v in self.wins_by_attempt.items()},
+            "strategy": mode_label,
             "adaptive_step": self.current_step,
             "adaptive_bet": self.get_bet(),
             "adaptive_series_pnl": round(self.series_pnl, 2),
