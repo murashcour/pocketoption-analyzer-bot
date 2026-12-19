@@ -570,15 +570,15 @@ async def handle_api_logs(request: web.Request) -> web.Response:
             continue
         if any(n in line for n in NOISE):
             continue
-        hud_lines.append(line)
+        hud_lines.append(c)
 
-    hud_html_lines = [ansi_to_html(line.rstrip("\r\n")) for line in hud_lines[-20:]]
+    hud_html_lines = [ansi_to_html(line) for line in hud_lines[-25:] if line]
 
     return web.json_response({
         "file": str(BOT_LOG_FILE.name),
         "count": len(raw_lines),
         "html": "<br>\n".join(html_lines),         # 100% полный вывод для вкладки "Логи бота (Live)"
-        "hud_html": "<br>\n".join(hud_html_lines), # Отфильтрованный хвост (только важные события) для HUD
+        "hud_html": "<br>".join(hud_html_lines),   # Отфильтрованный хвост без пустых строк (на каждой строке) для HUD
         "raw": "".join(raw_lines)
     })
 
@@ -956,8 +956,8 @@ INDEX_HTML = """<!DOCTYPE html>
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 6px 10px;
-      height: 70px;
-      max-height: 75px;
+      height: 115px;
+      max-height: 120px;
       overflow-y: auto;
       font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
       font-size: 11.5px;
