@@ -193,11 +193,10 @@ class TraderState:
             try:
                 closed = await asyncio.wait_for(client.closed_deals(), timeout=5.0)
             except asyncio.TimeoutError:
-                logger.warning("⚠️ PATCH_021: client.closed_deals() таймаут 5 сек — пропуск синхронизации")
+                logger.warning("update_trade_stats_from_closed: таймаут 5с")
                 return
 
             if not closed:
-                logger.info("📊 Статистика: closed_deals пуст")
                 return
 
             if self.start_timestamp <= 0:
@@ -213,7 +212,11 @@ class TraderState:
             else:
                 recent = [d for d in closed if d.get("openTimestamp", 0) >= self.start_timestamp]
 
-            if recent:
+            now = time.time()
+            # Задача 5: снизить частоту детального лога PATCH_021 (не чаще раз в 60 сек)
+            last_p21 = getattr(self, "_last_patch021_log_time", 0.0)
+            if recent and (now - last_p21 >= 60.0):
+                self._last_patch021_log_time = now
                 logger.info(f"PATCH_021: start={self.start_timestamp:.0f}, open[0]={recent[0].get('openTimestamp')}, recent={len(recent)}")
 
             if not recent:
@@ -224,9 +227,10 @@ class TraderState:
             self.ties = 0
             self.total_trades = 0
 
+            # Задача 4: таймаут 5 сек в цикле обработки
             for d in recent:
                 if time.time() - start_t > 5.0:
-                    logger.warning("⚠️ PATCH_021: цикл обработки closed_deals превысил 5 сек, прерывание")
+                    logger.warning("update_trade_stats_from_closed: таймаут 5с")
                     break
                 profit_str = str(d.get("profit", "0")).replace("+", "").replace(",", ".")
                 try:
@@ -243,11 +247,18 @@ class TraderState:
             self.total_trades = self.win_trades + self.loss_trades + self.ties
             _denom = self.win_trades + self.loss_trades
             _trade_wr = (self.win_trades / _denom * 100) if _denom > 0 else 0.0
-            logger.info(
-                f"📊 Статистика за сессию: {self.total_trades} "
-                f"(✅ {self.win_trades} / ❌ {self.loss_trades} / ⚪ {self.ties}) "
-                f"| WR {_trade_wr:.1f}% | closed={len(closed)}, recent={len(recent)}"
-            )
+
+            # Задача 5: Снижаем частоту логов summary (не чаще раз в 60 сек или при изменении числа сделок)
+            last_summary = getattr(self, "_last_summary_log_time", 0.0)
+            last_cnt = getattr(self, "_last_logged_trades_cnt", -1)
+            if (now - last_summary >= 60.0) or (self.total_trades != last_cnt):
+                self._last_summary_log_time = now
+                self._last_logged_trades_cnt = self.total_trades
+                logger.info(
+                    f"📊 Статистика за сессию: {self.total_trades} "
+                    f"(✅ {self.win_trades} / ❌ {self.loss_trades} / ⚪ {self.ties}) "
+                    f"| WR {_trade_wr:.1f}% | closed={len(closed)}, recent={len(recent)}"
+                )
         except Exception as e:
             logger.debug(f"Ошибка update_trade_stats_from_closed: {e}")
 

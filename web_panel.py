@@ -185,15 +185,15 @@ BALANCE_REGEX = re.compile(
 )
 
 
-def parse_log_telemetry(log_path: Path, max_lines: int = 400) -> Dict[str, Any]:
+def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]:
     """RU: Извлечение последней сделки, серии, сигналов и баланса из analyzer_bot.log."""
     res = {
         "balance": None,
         "last_trade": None,
         "series_num": 0,
-        "series_status": "UNKNOWN",
+        "series_status": "WAITING",
         "series_pnl": 0.0,
-        "series_trades": 0,
+        "series_trades": 1,
         "last_signal_text": "🎯 Последний сигнал: нет данных",
     }
     if not log_path.exists():
@@ -302,20 +302,19 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 400) -> Dict[str, Any]:
             }
             last_close_idx = idx
 
-        # Г. Старт или шаг серии
-        m_s = re.search(r"Серия\s+#(\d+)(?:\s*\|\s*Шаг\s+(\d+))?", line)
+        # Г. Старт или шаг серии (ищем последнее упоминание "Серия #N" в логе)
+        m_s = re.search(r"Серия\s+#(\d+)", line)
         if m_s:
             last_series_idx = idx
             last_series_num = int(m_s.group(1))
-            if m_s.group(2):
-                last_series_step = int(m_s.group(2))
-            m_pnl = re.search(r"Серия\s+PnL:\s*([+-]?\$?[0-9.]+)", line)
-            if m_pnl:
-                pstr = m_pnl.group(1).replace("$", "")
-                try:
-                    last_series_pnl = float(pstr)
-                except ValueError:
-                    pass
+            m_step_inline = re.search(r"Шаг\s+(\d+)", line)
+            if m_step_inline:
+                last_series_step = int(m_step_inline.group(1))
+            m_pnl_inline = re.search(r"Серия\s+PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
+            if m_pnl_inline:
+                s1, s2, num = m_pnl_inline.groups()
+                sign = -1 if (s1 == '-' or s2 == '-') else 1
+                last_series_pnl = sign * float(num)
 
     # 2. Формирование last_trade
     if last_close and last_open:
@@ -368,7 +367,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 400) -> Dict[str, Any]:
             "status": "open"
         }
 
-    # 3. Формирование статуса серии
+    # 3. Формирование статуса серии строго по ПОСЛЕДНЕЙ строке "Серия #N" из лога
     if last_series_idx != -1:
         res["series_num"] = last_series_num
         res["series_status"] = "OPEN"
@@ -376,20 +375,38 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 400) -> Dict[str, Any]:
         res["series_trades"] = last_series_step
 
         for line in tail[last_series_idx:]:
+            m_step = re.search(r"(?:Шаг|уровень|ДОГОН:\s*Шаг|стека:\s*\d+\s*→)\s*(\d+)", line)
+            if m_step:
+                res["series_trades"] = int(m_step.group(1))
+
+            m_pnl = re.search(r"Серия\s+PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
+            if m_pnl:
+                s1, s2, num = m_pnl.groups()
+                sign = -1 if (s1 == '-' or s2 == '-') else 1
+                res["series_pnl"] = sign * float(num)
+
             if "СЕРИЯ ВЫИГРАНА" in line:
                 res["series_status"] = "CLOSED_WIN"
-                m_win = re.search(r"Сделок:\s*(\d+).*?PnL:\s*([+-]?\$?[0-9.]+)", line)
+                m_win = re.search(r"Сделок:\s*(\d+).*?PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
                 if m_win:
                     res["series_trades"] = int(m_win.group(1))
-                    res["series_pnl"] = float(m_win.group(2).replace("$", "").replace("+", ""))
-                break
+                    s1, s2, num = m_win.group(2), m_win.group(3), m_win.group(4)
+                    sign = -1 if (s1 == '-' or s2 == '-') else 1
+                    res["series_pnl"] = sign * float(num)
             elif "СЕРИЯ ПРОИГРАНА" in line or "СТЕК ПРЕВЫСИЛ" in line:
                 res["series_status"] = "CLOSED_LOSS"
-                m_loss = re.search(r"Сделок:\s*(\d+).*?(?:убытка|PnL):\s*([+-]?\$?[0-9.]+)", line)
+                m_loss = re.search(r"Сделок:\s*(\d+).*?(?:убытка|PnL):\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
                 if m_loss:
                     res["series_trades"] = int(m_loss.group(1))
-                    res["series_pnl"] = -abs(float(m_loss.group(2).replace("$", "")))
-                break
+                    s1, s2, num = m_loss.group(2), m_loss.group(3), m_loss.group(4)
+                    sign = -1 if (s1 == '-' or s2 == '-') else 1
+                    res["series_pnl"] = -abs(sign * float(num))
+    else:
+        # Если в логе еще нет строки "Серия #", значит сессия только запущена
+        res["series_num"] = 1
+        res["series_status"] = "WAITING"
+        res["series_pnl"] = 0.0
+        res["series_trades"] = 1
 
     # 4. Формирование текста последнего сигнала
     if last_signal_data:
@@ -466,7 +483,7 @@ def get_combined_hud_data() -> Dict[str, Any]:
         state_badge = "🟢 В РАБОТЕ"
 
     # Парсинг телеметрии из лога
-    telemetry = parse_log_telemetry(BOT_LOG_FILE, max_lines=400)
+    telemetry = parse_log_telemetry(BOT_LOG_FILE, max_lines=1500)
     log_balance = telemetry.get("balance")
     reported_balance = hud.get("balance", 0.0)
     active_balance = log_balance if log_balance is not None else reported_balance
@@ -477,10 +494,41 @@ def get_combined_hud_data() -> Dict[str, Any]:
 
     hud_age_sec = int(time.time() - HUD_FILE.stat().st_mtime) if HUD_FILE.exists() else 999999
 
-    series_num = telemetry.get("series_num") or hud.get("total_series", 0)
-    series_status = telemetry.get("series_status", "UNKNOWN")
-    series_pnl = telemetry.get("series_pnl", hud.get("adaptive_series_pnl", 0.0))
-    series_trades = telemetry.get("series_trades", hud.get("adaptive_series_trades", 0))
+    # Задача 3: Статус серии строго по ПОСЛЕДНЕЙ строке "Серия #N" из лога (не из кэша / hud.json)
+    s_num_log = telemetry.get("series_num")
+    if s_num_log and s_num_log > 0:
+        series_num = s_num_log
+        series_status = telemetry.get("series_status", "OPEN")
+        series_pnl = telemetry.get("series_pnl", 0.0)
+        series_trades = telemetry.get("series_trades", 1)
+    else:
+        series_num = 1
+        series_status = "WAITING"
+        series_pnl = 0.0
+        series_trades = 1
+
+    # Задача 1: Расчет параметров карточки "Просадка и автостоп"
+    ref_bal = float(hud.get("ref_balance") or start_balance or cfg.get("trading", {}).get("initial_balance", 80.0))
+    drawdown_mode = str(cfg.get("drawdown_mode") or hud.get("drawdown_mode") or cfg.get("trading", {}).get("drawdown_mode", "usd"))
+    drawdown_action = str(cfg.get("drawdown_action") or hud.get("drawdown_action") or cfg.get("trading", {}).get("drawdown_action", "stop"))
+
+    try:
+        from execution_engine import calc_drawdown_threshold
+        _dd_lim, _dd_thresh, _dd_desc = calc_drawdown_threshold(ref_bal, active_balance)
+    except Exception:
+        _dd_thresh = float(hud.get("drawdown_threshold", 0.0))
+        _dd_lim = 0.0
+        _dd_desc = ""
+
+    if _dd_thresh <= 0 and hud.get("drawdown_threshold"):
+        _dd_thresh = float(hud.get("drawdown_threshold", 0.0))
+
+    autostop_triggered_now = bool(active_balance > 0 and _dd_thresh > 0 and active_balance <= _dd_thresh) or STOP_FLAG.exists()
+    autostop_threshold_str = f"${_dd_thresh:.2f}" if _dd_thresh > 0 else (hud.get("autostop_threshold_str") or f"${_dd_thresh:.2f}")
+    cushion_usd = max(0.0, active_balance - _dd_thresh) if _dd_thresh > 0 else active_balance
+
+    # Задача 2: Лимит сброса ставки
+    reset_bet_limit = cfg.get("reset_bet_after_losses") if "reset_bet_after_losses" in cfg else cfg.get("trading", {}).get("reset_bet_after_losses", 0)
 
     return {
         "status": state_str,
@@ -494,7 +542,7 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "balance": round(active_balance, 2),
         "balance_source": "log" if (log_balance is not None and log_balance != reported_balance) else "hud",
         "start_balance": round(start_balance, 2),
-        "ref_balance": hud.get("ref_balance", start_balance),
+        "ref_balance": round(ref_bal, 2),
         "pnl": pnl,
         "pnl_pct": pnl_pct,
         "wr_series": hud.get("wr_series", 0.0),
@@ -516,7 +564,7 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "global_consecutive_losses": hud.get("global_consecutive_losses", 0),
         "pair_consecutive_losses": hud.get("pair_consecutive_losses", 0),
         "max_consecutive_losses_limit": cfg.get("pause_after_consecutive_losses", 3),
-        "reset_bet_after_losses_limit": cfg.get("reset_bet_after_losses", 0),
+        "reset_bet_after_losses_limit": reset_bet_limit,
         "pause_duration_minutes": cfg.get("pause_duration_minutes", 30),
         "wins_by_attempt": hud.get("wins_by_attempt", {}),
         "work_hours_enabled": work_on,
@@ -524,6 +572,14 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "in_work_hours": in_h,
         "max_trades_count": cfg.get("max_trades_count", 50),
         "max_trades_enabled": cfg.get("max_trades_enabled", True),
+        # Задача 1: Поля просадки и автостопа
+        "drawdown_mode": drawdown_mode,
+        "drawdown_action": drawdown_action,
+        "drawdown_threshold": round(_dd_thresh, 2),
+        "autostop_threshold_str": autostop_threshold_str,
+        "autostop_triggered_now": autostop_triggered_now,
+        "drawdown_cushion_usd": round(cushion_usd, 2),
+        "max_drawdown_percent": cfg.get("max_drawdown_percent", 30),
         # Задачи 1, 2, 3:
         "last_trade": telemetry.get("last_trade"),
         "series_num": series_num,
@@ -879,6 +935,12 @@ INDEX_HTML = """<!DOCTYPE html>
       gap: 16px;
       margin-bottom: 20px;
     }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+      margin-bottom: 20px;
+    }
     .grid-2 {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
@@ -1098,8 +1160,8 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="grid-2">
-      <!-- Risk Guards Card -->
+    <div class="grid-3">
+      <!-- 1. Risk Guards Card -->
       <div class="card">
         <div class="card-title">🛡️ Защитные счетчики рисков</div>
         <div style="margin-bottom: 12px;">
@@ -1122,13 +1184,43 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
 
         <div style="font-size: 12px; color: var(--text-dim); margin-top: 10px;">
-          • Сброс ставки: <span id="lbl-reset-bet-info">отключён (0)</span><br>
+          • Сброс ставки: <span id="lbl-reset-bet-info">отключён (ставка растёт по всей лестнице)</span><br>
           • Длительность глобальной паузы: 30 минут<br>
           • Блокировка плохой пары (bad_pairs): 10 минут
         </div>
       </div>
 
-      <!-- Reference & Capital Card -->
+      <!-- 2. Drawdown & Autostop Card (Задача 1) -->
+      <div class="card">
+        <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+          <span>🛑 Просадка и автостоп</span>
+          <span id="badge-autostop" class="status-badge text-green" style="font-size: 10px; padding: 2px 8px;">В НОРМЕ</span>
+        </div>
+        <table>
+          <tr>
+            <td>Порог автостопа:</td>
+            <td><strong id="val-autostop-thresh" class="text-red">—</strong></td>
+          </tr>
+          <tr>
+            <td>Запас до стопа:</td>
+            <td><strong id="val-drawdown-cushion" class="text-green">$0.00</strong></td>
+          </tr>
+          <tr>
+            <td>Режим просадки:</td>
+            <td><span id="val-drawdown-mode" class="text-blue">USD (риск серии + 30%)</span></td>
+          </tr>
+          <tr>
+            <td>Действие при просадке:</td>
+            <td><span id="val-drawdown-action">Остановка (STOP)</span></td>
+          </tr>
+          <tr>
+            <td>Базовый уровень (Ref):</td>
+            <td id="val-drawdown-ref">$0.00</td>
+          </tr>
+        </table>
+      </div>
+
+      <!-- 3. Reference & Capital Card -->
       <div class="card">
         <div class="card-title">📈 Стратегия & Капитал</div>
         <table>
@@ -1385,9 +1477,9 @@ INDEX_HTML = """<!DOCTYPE html>
         sVal.className = 'card-val text-blue';
         sSub.innerText = `Ставка: $${d.adaptive_bet.toFixed(2)} | Сделок в серии: ${d.series_trades}`;
       } else {
-        sVal.innerText = `Серия #${sNum} — ОТКРЫТА (шаг ${d.adaptive_step}/${maxSteps})`;
+        sVal.innerText = `Серия #${sNum} — Ожидание первого сигнала`;
         sVal.className = 'card-val text-blue';
-        sSub.innerText = `PnL: ${sSign}$${sPnl.toFixed(2)} | Ставка: $${d.adaptive_bet.toFixed(2)}`;
+        sSub.innerText = `Ставка: $${(d.adaptive_bet || 1.0).toFixed(2)} | Макс. шагов: ${maxSteps}`;
       }
 
       // 3. Задача 1: Фиксация последней сделки
@@ -1455,8 +1547,56 @@ INDEX_HTML = """<!DOCTYPE html>
         else pDots[i].classList.remove('filled');
       }
 
+      // Задача 2: Динамический текст сброса ставки
       const resetLim = d.reset_bet_after_losses_limit || 0;
-      document.getElementById('lbl-reset-bet-info').innerText = resetLim > 0 ? `при шаге > ${resetLim}` : 'отключён (0)';
+      const resetEl = document.getElementById('lbl-reset-bet-info');
+      if (resetEl) {
+        resetEl.innerText = resetLim === 0 
+          ? 'отключён (ставка растёт по всей лестнице)' 
+          : `при шаге > ${resetLim}`;
+      }
+
+      // Задача 1: Карточка "Просадка и автостоп"
+      const ddThresh = d.autostop_threshold_str || (d.drawdown_threshold ? '$' + d.drawdown_threshold.toFixed(2) : '—');
+      const threshEl = document.getElementById('val-autostop-thresh');
+      if (threshEl) threshEl.innerText = ddThresh;
+
+      const cushion = d.drawdown_cushion_usd || 0;
+      const cushionEl = document.getElementById('val-drawdown-cushion');
+      if (cushionEl) {
+        cushionEl.innerText = '$' + cushion.toFixed(2);
+        cushionEl.className = cushion > 0 ? 'text-green' : 'text-red';
+      }
+
+      const modeStr = (d.drawdown_mode || 'usd').toUpperCase();
+      const modeEl = document.getElementById('val-drawdown-mode');
+      if (modeEl) {
+        modeEl.innerText = modeStr === 'USD' ? 'USD (риск серии + 30%)' : `${modeStr} (${d.max_drawdown_percent || 30}%)`;
+      }
+
+      const actionStr = (d.drawdown_action || 'stop').toUpperCase();
+      const actionEl = document.getElementById('val-drawdown-action');
+      if (actionEl) {
+        actionEl.innerText = actionStr === 'STOP' ? 'Остановка (STOP)' : 'Пауза (PAUSE)';
+      }
+
+      const refEl = document.getElementById('val-drawdown-ref');
+      if (refEl) {
+        refEl.innerText = '$' + (d.ref_balance || d.start_balance || 0).toFixed(2);
+      }
+
+      const asBadge = document.getElementById('badge-autostop');
+      if (asBadge) {
+        if (d.autostop_triggered_now) {
+          asBadge.innerText = 'СРАБОТАЛ (СТОП)';
+          asBadge.className = 'status-badge text-red';
+          asBadge.style.borderColor = 'var(--accent-red)';
+        } else {
+          asBadge.innerText = 'В НОРМЕ';
+          asBadge.className = 'status-badge text-green';
+          asBadge.style.borderColor = 'var(--accent-green)';
+        }
+      }
 
       // 6. Базовая таблица
       document.getElementById('tbl-start-bal').innerText = '$' + d.start_balance.toFixed(2);
