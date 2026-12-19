@@ -546,7 +546,7 @@ async def handle_api_hud(request: web.Request) -> web.Response:
 
 
 async def handle_api_logs(request: web.Request) -> web.Response:
-    """RU: Возвращает последние 100 строк логов с ANSI разметкой."""
+    """RU: Возвращает логи с ANSI разметкой: полный вывод (html) и отфильтрованный хвост (hud_html)."""
     try:
         limit = int(request.query.get("lines", 100))
     except ValueError:
@@ -554,10 +554,31 @@ async def handle_api_logs(request: web.Request) -> web.Response:
 
     raw_lines = read_file_tail(BOT_LOG_FILE, limit)
     html_lines = [ansi_to_html(line.rstrip("\r\n")) for line in raw_lines]
+
+    # Фильтр для компактного хвоста на главной странице HUD (убираем шум и спам):
+    NOISE = (
+        "PATCH_021:",
+        "[CHECK_WIN]",
+        "[Стратегия:",
+        "update_trade_stats",
+        "closed_deals пуст",
+    )
+    hud_lines = []
+    for line in raw_lines:
+        c = line.strip()
+        if not c or c.endswith("[INFO]"):
+            continue
+        if any(n in line for n in NOISE):
+            continue
+        hud_lines.append(line)
+
+    hud_html_lines = [ansi_to_html(line.rstrip("\r\n")) for line in hud_lines[-20:]]
+
     return web.json_response({
         "file": str(BOT_LOG_FILE.name),
         "count": len(raw_lines),
-        "html": "<br>\n".join(html_lines),
+        "html": "<br>\n".join(html_lines),         # 100% полный вывод для вкладки "Логи бота (Live)"
+        "hud_html": "<br>\n".join(hud_html_lines), # Отфильтрованный хвост (только важные события) для HUD
         "raw": "".join(raw_lines)
     })
 
@@ -930,6 +951,20 @@ INDEX_HTML = """<!DOCTYPE html>
       white-space: pre-wrap;
       word-break: break-all;
     }
+    .hud-log-container {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      height: 70px;
+      max-height: 75px;
+      overflow-y: auto;
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.35;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
     .log-toolbar {
       display: flex;
       justify-content: space-between;
@@ -1132,21 +1167,18 @@ INDEX_HTML = """<!DOCTYPE html>
       🎯 Последний сигнал: загрузка...
     </div>
 
-    <!-- Живой лог бота прямо в HUD Дашборде -->
-    <div class="card" style="margin-top: 16px;">
-      <div class="log-toolbar">
-        <div class="log-filter">
-          <span style="font-weight: 700; font-size: 14px; color: #fff; display: flex; align-items: center; gap: 8px;">
-            📜 Живой лог бота (Realtime Live Logs)
-          </span>
-          <button class="btn" onclick="fetchBotLogs()">🔄 Обновить</button>
-          <button id="autoscroll-btn-hud" class="btn btn-blue" onclick="toggleAutoScroll()">Автоскролл: ВКЛ</button>
-        </div>
-        <div>
-          <span style="color: var(--text-dim); font-size: 12px;">Последние 100 строк (ANSI HTML)</span>
+    <!-- Компактный живой лог на 3 строчки с фильтром -->
+    <div class="card" style="margin-top: 12px; padding: 10px 14px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+        <span style="font-weight: 700; font-size: 12px; color: #fff; display: flex; align-items: center; gap: 6px;">
+          📜 Живой лог (последние события)
+        </span>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <button class="btn" style="padding: 2px 8px; font-size: 11px;" onclick="fetchBotLogs()">🔄</button>
+          <button id="autoscroll-btn-hud" class="btn btn-blue" style="padding: 2px 8px; font-size: 11px;" onclick="toggleAutoScroll()">Автоскролл: ВКЛ</button>
         </div>
       </div>
-      <div id="hud-bot-logs-viewer" class="log-container" style="height: 420px;">Загрузка логов...</div>
+      <div id="hud-bot-logs-viewer" class="hud-log-container">Загрузка логов...</div>
     </div>
   </div>
 
@@ -1475,17 +1507,18 @@ INDEX_HTML = """<!DOCTYPE html>
     try {
       const res = await fetch('/api/logs?lines=100');
       const d = await res.json();
-      const content = d.html || 'Логи пусты.';
 
+      // 1. Полный вывод для вкладки "Логи бота (Live)" (не трогаем!)
       const vTab = document.getElementById('bot-logs-viewer');
       if (vTab) {
-        vTab.innerHTML = content;
+        vTab.innerHTML = d.html || 'Логи пусты.';
         if (autoScroll) vTab.scrollTop = vTab.scrollHeight;
       }
 
+      // 2. Отфильтрованный компактный хвост для главной страницы HUD (3 строчки)
       const vHud = document.getElementById('hud-bot-logs-viewer');
       if (vHud) {
-        vHud.innerHTML = content;
+        vHud.innerHTML = d.hud_html || d.html || 'Логи пусты.';
         if (autoScroll) vHud.scrollTop = vHud.scrollHeight;
       }
     } catch (e) {
