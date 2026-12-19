@@ -396,22 +396,34 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 400) -> Dict[str, Any]:
         s_dir = last_signal_data["direction"]
         s_pair = last_signal_data["pair"]
         s_price = last_signal_data["price"]
+        dir_color = "#3fb950" if s_dir.upper() == "CALL" else "#f85149"
+        pair_color = "#58a6ff"
+        dir_span = f'<span style="color: {dir_color}; font-weight: 700;">{s_dir}</span>'
+        pair_span = f'<span style="color: {pair_color}; font-weight: 700;">{s_pair}</span>'
+
         if last_open and abs(last_open["line_idx"] - last_signal_data["line_idx"]) <= 5:
             payout = last_open.get("payout", 92)
             op_time = last_open["time"]
             res["last_signal_text"] = (
-                f"🎯 Последний сигнал: {s_dir} {s_pair} @ {s_price}, "
-                f"экспирация 60 сек, payout {payout}%, {op_time}"
+                f"🎯 Последний сигнал: &nbsp; {dir_span} &nbsp;&nbsp; {pair_span} &nbsp;&nbsp; "
+                f"@ {s_price}, экспирация 60 сек, payout {payout}%, {op_time}"
             )
         else:
-            res["last_signal_text"] = f"🎯 Последний сигнал: {s_dir} {s_pair} @ {s_price} (экспирация 60 сек)"
+            res["last_signal_text"] = (
+                f"🎯 Последний сигнал: &nbsp; {dir_span} &nbsp;&nbsp; {pair_span} &nbsp;&nbsp; "
+                f"@ {s_price} (экспирация 60 сек)"
+            )
     elif last_open:
         o_dir = last_open["direction"]
         o_pair = last_open["pair"]
         o_payout = last_open.get("payout", 92)
         o_time = last_open["time"]
+        dir_color = "#3fb950" if o_dir.upper() == "CALL" else "#f85149"
+        pair_color = "#58a6ff"
+        dir_span = f'<span style="color: {dir_color}; font-weight: 700;">{o_dir}</span>'
+        pair_span = f'<span style="color: {pair_color}; font-weight: 700;">{o_pair}</span>'
         res["last_signal_text"] = (
-            f"🎯 Последний сигнал: {o_dir} {o_pair}, "
+            f"🎯 Последний сигнал: &nbsp; {dir_span} &nbsp;&nbsp; {pair_span} &nbsp;&nbsp; "
             f"экспирация 60 сек, payout {o_payout}%, {o_time}"
         )
 
@@ -1395,7 +1407,7 @@ INDEX_HTML = """<!DOCTYPE html>
       // 7. Задача 3: Отдельный блок "Последний сигнал"
       const sigEl = document.getElementById('val-last-signal');
       if (d.last_signal) {
-        sigEl.innerText = d.last_signal;
+        sigEl.innerHTML = d.last_signal;
       }
 
       // 8. Задача 4: Индикатор зависания бота
