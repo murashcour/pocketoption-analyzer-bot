@@ -2,7 +2,17 @@
 """
 trader_state.py: Управление состоянием торговой сессии, счётчиками винрейта и статистикой.
 Trader state tracking, session winrate counters, closed deals auditing, and adaptive ladder step state.
+
+[Arena.ai Agent / Рефакторинг]:
+  - RU: Выделение класса TraderState; интеграция состояния адаптивной лестницы x1.3;
+        исправление сброса start_timestamp и безопасные методы mark_bad_pair / is_bad_pair.
+  - EN: Modular extraction of TraderState; persistent adaptive x1.3 ladder state tracking;
+        fixed start_timestamp crash and implemented safe mark_bad_pair / is_bad_pair routines.
+[DeepSeek / Исходный код]:
+  - RU: Учёт серий (победы/поражения), попыток 1..4, closed_deals парсер, ротация пар при пропусках.
+  - EN: Series win/loss tracking, attempt counters, closed_deals session parser, skip streak limits.
 """
+import asyncio
 import time
 from datetime import datetime
 from typing import List, Optional
@@ -13,6 +23,11 @@ from config_manager import CFG, logger
 class TraderState:
     """RU: Состояние торговой сессии и статистика. / EN: Trading session state and performance counters."""
 
+    # =====================================================================
+    # [DeepSeek / Исходный код] + [Arena.ai Agent / Адаптивная лестница]
+    # RU: Инициализация счетчиков сделок, серий, фильтров плохих пар и адаптивной лестницы.
+    # EN: Initialize series/trade counters, bad pairs registry, and adaptive geometric ladder state.
+    # =====================================================================
     def __init__(self, pairs: List[str]):
         self.pairs = pairs
         self.current_idx = 0
@@ -51,14 +66,25 @@ class TraderState:
         self.max_trades = CFG.get("max_trades_count", 100) if CFG.get("max_trades_enabled", False) else None
         self.strategy_mode = CFG.get("strategy_mode", "FlipCore")
 
+        # [Arena.ai Agent / Патч: Лестница x1.3]
+        # RU: Поля адаптивной геометрической лестницы x1.3, сохраняемые между вызовами.
+        # EN: Persistent adaptive geometric x1.3 ladder state fields retained across deals.
         self.adaptive_step: int = 1
         self.adaptive_bet: float = float(CFG.get("geometric_start_bet", 1.0))
         self.adaptive_series_pnl: float = 0.0
         self.adaptive_series_trades: int = 0
 
+        # [Arena.ai Agent / Защитные счетчики рисков]
+        # RU: Счетчики минусов для принудительной ротации пар (2 минуса) и глобальной паузы (4 минуса).
+        # EN: Consecutive loss tracking counters for asset rotation and global pause.
         self.pair_consecutive_losses: dict = {}
         self.global_consecutive_losses: int = 0
 
+    # =====================================================================
+    # [Arena.ai Agent / Патч: Защита от сбоев]
+    # RU: Временная блокировка проблемных пар (NO_DATA / сбои котировок).
+    # EN: Temporary cooldown for problematic assets (e.g. on NO_DATA / feed errors).
+    # =====================================================================
     def mark_bad_pair(self, pair: str, minutes: int = 10):
         expire = time.time() + minutes * 60
         self.bad_pairs[pair] = expire
@@ -72,6 +98,11 @@ class TraderState:
             del self.bad_pairs[pair]
         return False
 
+    # =====================================================================
+    # [DeepSeek / Исходный код]
+    # RU: Управление текущей парой и циклическая ротация по списку.
+    # EN: Current asset index management and circular list rotation.
+    # =====================================================================
     def current_pair(self) -> str:
         return self.pairs[self.current_idx] if self.pairs else "EURUSD_otc"
 
@@ -90,6 +121,7 @@ class TraderState:
         )
 
     def set_current_pair(self, pair: str, reason: str = ""):
+        """RU: Установка текущей пары с сохранением прогресса серии (Шаг, PnL, ставка)."""
         if not pair:
             return
         if not self.pairs:
@@ -138,6 +170,7 @@ class TraderState:
         target_p = pair or self.current_pair()
         if is_tie:
             self.ties += 1
+            # Возврат (ничья) не считается ни убытком, ни победой
             return
         elif is_win:
             self.win_trades += 1
@@ -149,9 +182,20 @@ class TraderState:
             self.pair_consecutive_losses[target_p] = self.pair_consecutive_losses.get(target_p, 0) + 1
             self.global_consecutive_losses += 1
 
+    # =====================================================================
+    # [DeepSeek / Исходный код: PATCH_009 / 018 / 021]
+    # RU: Синхронизация статистики с историей закрытых сделок брокера (closed_deals).
+    # EN: Synchronize session metrics with broker's server-side closed_deals stream.
+    # =====================================================================
     async def update_trade_stats_from_closed(self, client):
         try:
-            closed = await client.closed_deals()
+            start_t = time.time()
+            try:
+                closed = await asyncio.wait_for(client.closed_deals(), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.warning("⚠️ PATCH_021: client.closed_deals() таймаут 5 сек — пропуск синхронизации")
+                return
+
             if not closed:
                 logger.info("📊 Статистика: closed_deals пуст")
                 return
@@ -159,6 +203,8 @@ class TraderState:
             if self.start_timestamp <= 0:
                 self.start_timestamp = time.time()
 
+            # RU: Не подтягивать старые сделки, если текущая сессия еще не открыла ни одной сделки
+            # EN: Do not pull past broker deals if current session hasn't opened any trades yet
             if self.total_series == 0 and not self.trade_ids:
                 return
 
@@ -179,6 +225,9 @@ class TraderState:
             self.total_trades = 0
 
             for d in recent:
+                if time.time() - start_t > 5.0:
+                    logger.warning("⚠️ PATCH_021: цикл обработки closed_deals превысил 5 сек, прерывание")
+                    break
                 profit_str = str(d.get("profit", "0")).replace("+", "").replace(",", ".")
                 try:
                     profit = float(profit_str)
@@ -205,6 +254,11 @@ class TraderState:
     async def update_trade_stats_on_stop(self, client, start_time: float):
         await self.update_trade_stats_from_closed(client)
 
+    # =====================================================================
+    # [DeepSeek / Исходный код] + [Arena.ai Agent / Динамическая ротация]
+    # RU: Реакция на исход серии и пропуск (on_win, on_loss, on_skip).
+    # EN: Series event handlers and skip limit triggers (on_win, on_loss, on_skip).
+    # =====================================================================
     def on_win(self):
         self._record_stats(True)
         self.skip_streak = 0
