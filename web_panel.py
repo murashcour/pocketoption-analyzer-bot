@@ -522,6 +522,8 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "work_hours_enabled": work_on,
         "work_hours": work_h,
         "in_work_hours": in_h,
+        "max_trades_count": cfg.get("max_trades_count", 50),
+        "max_trades_enabled": cfg.get("max_trades_enabled", True),
         # Задачи 1, 2, 3:
         "last_trade": telemetry.get("last_trade"),
         "series_num": series_num,
@@ -1129,6 +1131,23 @@ INDEX_HTML = """<!DOCTYPE html>
     <div id="val-last-signal" class="card" style="margin-top: 16px; font-size: 14px; font-weight: 600; background: #161b22; border-left: 4px solid var(--accent-blue); padding: 14px 18px;">
       🎯 Последний сигнал: загрузка...
     </div>
+
+    <!-- Живой лог бота прямо в HUD Дашборде -->
+    <div class="card" style="margin-top: 16px;">
+      <div class="log-toolbar">
+        <div class="log-filter">
+          <span style="font-weight: 700; font-size: 14px; color: #fff; display: flex; align-items: center; gap: 8px;">
+            📜 Живой лог бота (Realtime Live Logs)
+          </span>
+          <button class="btn" onclick="fetchBotLogs()">🔄 Обновить</button>
+          <button id="autoscroll-btn-hud" class="btn btn-blue" onclick="toggleAutoScroll()">Автоскролл: ВКЛ</button>
+        </div>
+        <div>
+          <span style="color: var(--text-dim); font-size: 12px;">Последние 100 строк (ANSI HTML)</span>
+        </div>
+      </div>
+      <div id="hud-bot-logs-viewer" class="log-container" style="height: 420px;">Загрузка логов...</div>
+    </div>
   </div>
 
   <!-- TAB 2: LIVE BOT LOGS -->
@@ -1287,9 +1306,13 @@ INDEX_HTML = """<!DOCTYPE html>
 
   function toggleAutoScroll() {
     autoScroll = !autoScroll;
-    const btn = document.getElementById('autoscroll-btn');
-    btn.innerText = autoScroll ? 'Автоскролл: ВКЛ' : 'Автоскролл: ВЫКЛ';
-    btn.className = autoScroll ? 'btn btn-blue' : 'btn';
+    ['autoscroll-btn', 'autoscroll-btn-hud'].forEach(id => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.innerText = autoScroll ? 'Автоскролл: ВКЛ' : 'Автоскролл: ВЫКЛ';
+        btn.className = autoScroll ? 'btn btn-blue' : 'btn';
+      }
+    });
   }
 
   // Poll HUD telemetry
@@ -1366,9 +1389,13 @@ INDEX_HTML = """<!DOCTYPE html>
         ltSub.innerText = 'Нет данных по сделкам';
       }
 
-      // 4. Винрейты и счетчики
+      // 4. Винрейты и счетчики (сделок 50 выполнено 32)
       document.getElementById('val-winrates').innerText = `${d.wr_series.toFixed(1)}% / ${d.wr_trades.toFixed(1)}%`;
-      document.getElementById('val-counts').innerText = `Серий: ${d.total_series} | Сделок: ${d.total_trades} (${d.win_trades}W / ${d.loss_trades}L / ${d.ties}T)`;
+      const maxTr = d.max_trades_count || 50;
+      const countStr = d.max_trades_enabled
+        ? `Сделок: ${maxTr} | Выполнено: ${d.total_trades} (${d.win_trades}W / ${d.loss_trades}L / ${d.ties}T)`
+        : `Серий: ${d.total_series} | Сделок: ${d.total_trades} (${d.win_trades}W / ${d.loss_trades}L / ${d.ties}T)`;
+      document.getElementById('val-counts').innerText = countStr;
 
       document.getElementById('val-strategy').innerText = d.strategy_mode;
       document.getElementById('val-uptime').innerText = d.uptime_str;
@@ -1448,10 +1475,18 @@ INDEX_HTML = """<!DOCTYPE html>
     try {
       const res = await fetch('/api/logs?lines=100');
       const d = await res.json();
-      const viewer = document.getElementById('bot-logs-viewer');
-      viewer.innerHTML = d.html || 'Логи пусты.';
-      if (autoScroll) {
-        viewer.scrollTop = viewer.scrollHeight;
+      const content = d.html || 'Логи пусты.';
+
+      const vTab = document.getElementById('bot-logs-viewer');
+      if (vTab) {
+        vTab.innerHTML = content;
+        if (autoScroll) vTab.scrollTop = vTab.scrollHeight;
+      }
+
+      const vHud = document.getElementById('hud-bot-logs-viewer');
+      if (vHud) {
+        vHud.innerHTML = content;
+        if (autoScroll) vHud.scrollTop = vHud.scrollHeight;
       }
     } catch (e) {
       console.warn("Logs error:", e);
@@ -1610,7 +1645,7 @@ INDEX_HTML = """<!DOCTYPE html>
   // Periodic Auto-refresh loop
   setInterval(() => {
     fetchHUD();
-    if (activeTab === 'logs') fetchBotLogs();
+    if (activeTab === 'hud' || activeTab === 'logs') fetchBotLogs();
     if (activeTab === 'manual') { fetchManualStatus(); fetchManualLogs(); }
   }, 2500);
 
