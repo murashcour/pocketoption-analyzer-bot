@@ -2142,7 +2142,15 @@ INDEX_HTML = """<!DOCTYPE html>
           if (mEl) mEl.innerText = d.hud.bet_mode_label;
         }
         document.getElementById('m-val-step').innerText = `Шаг ${d.hud.adaptive_step || 1} ($${(d.hud.adaptive_bet || 1.0).toFixed(2)})`;
-        document.getElementById('m-val-pnl').innerText = `$${(d.hud.pnl || 0.0).toFixed(2)}`;
+        const _sTrades = (d.hud.series_trades !== undefined) ? Number(d.hud.series_trades) : Math.max(0, Number(d.hud.adaptive_step || 1) - 1);
+        const _sPnl = (d.hud.adaptive_series_pnl !== undefined) ? Number(d.hud.adaptive_series_pnl) : 0;
+        const _pnlEl = document.getElementById('m-val-pnl');
+        if (_pnlEl) {
+          const _pnlStr = _sPnl > 0 ? `+$${_sPnl.toFixed(2)}` : (_sPnl < 0 ? `-$${Math.abs(_sPnl).toFixed(2)}` : '$0.00');
+          _pnlEl.innerText = `${_sTrades} / ${_pnlStr}`;
+          _pnlEl.style.color = _sPnl > 0 ? '#3fb950' : (_sPnl < 0 ? '#f85149' : 'var(--text-dim)');
+          _pnlEl.style.fontWeight = _sPnl !== 0 ? 'bold' : 'normal';
+        }
         document.getElementById('m-val-counts').innerText = `${d.hud.win_trades || 0}W / ${d.hud.loss_trades || 0}L`;
 
         // 1. Винрейты и счетчики ручной сессии

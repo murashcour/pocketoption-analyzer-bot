@@ -161,6 +161,7 @@ class ManualTraderState:
         self.cur_step = 1
         self.cur_bet = self.start_bet
         self.series_pnl = 0.0
+        self.series_trades = 0
 
         # Настройки ручной торговли
         self.deal_duration_sec = int(cfg.get("manual_deal_duration_sec", cfg.get("expiration", 60)))
@@ -204,6 +205,7 @@ class ManualTraderState:
         profit = round(bet * (payout_pct / 100.0), 2)
         self.wins += 1
         self.series_pnl = round(self.series_pnl + profit, 2)
+        self.series_trades += 1
         prev_step = self.cur_step
         self.wins_by_attempt[prev_step] = self.wins_by_attempt.get(prev_step, 0) + 1
 
@@ -213,6 +215,7 @@ class ManualTraderState:
             self.cur_step = 1
             self.cur_bet = self.start_bet
             self.series_pnl = 0.0
+            self.series_trades = 0
             series_reset = True
         else:  # compensation
             if self.series_pnl >= self.profit_threshold:
@@ -220,6 +223,7 @@ class ManualTraderState:
                 self.cur_step = 1
                 self.cur_bet = self.start_bet
                 self.series_pnl = 0.0
+                self.series_trades = 0
                 series_reset = True
             else:
                 self.cur_step = max(1, self.cur_step - 1)
@@ -237,6 +241,7 @@ class ManualTraderState:
         bet = self.get_bet()
         self.losses += 1
         self.series_pnl = round(self.series_pnl - bet, 2)
+        self.series_trades += 1
 
         series_failed = False
         if self.bet_mode == "flat":
@@ -249,6 +254,7 @@ class ManualTraderState:
                 self.cur_step = 1
                 self.cur_bet = self.start_bet
                 self.series_pnl = 0.0
+                self.series_trades = 0
                 series_failed = True
             else:
                 self.cur_bet = self.get_bet()
@@ -266,6 +272,7 @@ class ManualTraderState:
         self.cur_step = 1
         self.cur_bet = self.start_bet
         self.series_pnl = 0.0
+        self.series_trades = 0
         self.write_hud()
 
     def write_hud(self):
@@ -305,6 +312,7 @@ class ManualTraderState:
             "adaptive_step": self.cur_step,
             "adaptive_bet": self.get_bet(),
             "adaptive_series_pnl": round(self.series_pnl, 2),
+            "series_trades": getattr(self, "series_trades", 0),
             "deal_duration_sec": self.deal_duration_sec,
             "wins_by_attempt": {str(k): v for k, v in self.wins_by_attempt.items()},
             "last_deal_pair": getattr(self, "last_deal_info", {}).get("pair", ""),
