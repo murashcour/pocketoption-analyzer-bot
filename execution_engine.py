@@ -676,7 +676,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
         cur_series = state.total_series + 1
 
         _reset_bet_after = int(CFG.get("reset_bet_after_losses", 6))
-        if cur_step > _reset_bet_after:
+        if _reset_bet_after > 0 and cur_step > _reset_bet_after:
             cur_bet = _start_bet
             state.adaptive_bet = cur_bet
             logger.info(
@@ -790,7 +790,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
 
                 old_step = state.adaptive_step
                 state.adaptive_step = max(1, state.adaptive_step - 1)
-                if state.adaptive_step > _reset_bet_after:
+                if _reset_bet_after > 0 and state.adaptive_step > _reset_bet_after:
                     state.adaptive_bet = _start_bet
                 else:
                     state.adaptive_bet = round(_start_bet * (_mult ** (state.adaptive_step - 1)), 2)
@@ -846,7 +846,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 state.adaptive_series_trades = 0
                 return False
             else:
-                if state.adaptive_step > _reset_bet_after:
+                if _reset_bet_after > 0 and state.adaptive_step > _reset_bet_after:
                     state.adaptive_bet = _start_bet
                     logger.warning(
                         f"❌ [ADAPTIVE] LOSS (-${loss_amount:.2f}) | Шаг {old_step} → {state.adaptive_step} "
