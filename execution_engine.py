@@ -2,6 +2,17 @@
 """
 execution_engine.py: Исполнение ордеров, управление сериями ставок (Мартингейл, Адаптивная лестница, Усреднение).
 Trade execution engine, order routing, martingale ladder sequencing, adaptive d'Alembert scaling, and candle averaging.
+
+[Arena.ai Agent / Рефакторинг]:
+  - RU: Выделение движка исполнения ордеров в отдельный модуль;
+        реализация и верификация адаптивной лестницы x1.3 (откат -1 на win, подъем +1 на loss, сброс при PnL > 0);
+        обязательный повторный анализ сигнала перед каждым шагом (исключение догонов вслепую).
+  - EN: Modular extraction of execution engine; implementation & verification of bidirectional
+        adaptive geometric ladder x1.3 (step -1 on win, step +1 on loss, reset when series PnL > 0);
+        mandatory technical signal analysis before each individual trade (no blind chasing).
+[DeepSeek / Исходный код]:
+  - RU: Классический мартингейл (фиксированные и процентные ступени), safe check_win, усреднение по forming-свечам.
+  - EN: Classic multiplier martingale, fixed tier schedules, check_win timeout guard, forming candle averaging.
 """
 import asyncio
 import os
@@ -36,7 +47,14 @@ from strategy_classic import get_adaptive_expiration
 from strategy_orchestrator import full_analysis
 
 
+# =====================================================================
+# [DeepSeek / Исходный код]
+# RU: Обработчик остановки (сигналы ОС SIGINT, SIGTERM и файл stop.flag).
+# EN: Graceful stop signal monitor (SIGINT, SIGTERM OS interrupts, and stop.flag file).
+# =====================================================================
 class StopChecker:
+    """RU: Перехват команд остановки бота. / EN: Intercept bot shutdown requests."""
+
     def __init__(self):
         self._stop = False
         signal.signal(signal.SIGINT, self._handler)
@@ -61,7 +79,38 @@ class StopChecker:
             await asyncio.sleep(1)
 
 
-def get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:
+# =====================================================================
+# [Arena.ai Agent / Адаптивная лестница x1.3] + [DeepSeek / Классические ступени]
+# RU: Расчет ступеней мартингейла: адаптивная геометрическая лестница x1.3
+#     или классическая прогрессия с балансовыми тирами.
+# EN: Martingale steps calculation: adaptive x1.3 geometric progression
+#     or classic balance tier progression.
+# =====================================================================
+def get_martingale_steps(
+    balance: float = 0.0,
+    double_mode: bool = False,
+    bet_mode: Optional[str] = None,
+    start_bet: Optional[float] = None,
+    multiplier: Optional[float] = None,
+    max_steps: Optional[int] = None,
+) -> List[float]:
+    """RU: Ступени мартингейла с поддержкой режимов 'compensation', 'martingale' и 'flat'."""
+    bm = (bet_mode or str(CFG.get("bet_mode") or CFG.get("money_management_mode") or "")).lower()
+    start = float(start_bet if start_bet is not None else CFG.get("geometric_start_bet", CFG.get("fixed_bet", 1.0)))
+
+    if bm in ("flat", "фикса", "fixed"):
+        return [round(start, 2)]
+
+    if bm in ("compensation", "компенсация") or (not bm and CFG.get("adaptive_martingale", False)):
+        mult = float(multiplier if multiplier is not None else CFG.get("adaptive_multiplier", 1.3))
+        steps_count = int(max_steps if max_steps is not None else CFG.get("adaptive_max_steps", 13))
+        return [round(start * (mult ** i), 2) for i in range(steps_count)]
+
+    if bm in ("martingale", "мартингейл"):
+        mult = float(multiplier if multiplier is not None else CFG.get("martingale_multiplier", CFG.get("geometric_multiplier", 2.0)))
+        steps_count = int(max_steps if max_steps is not None else CFG.get("martingale_steps_count", CFG.get("geometric_max_steps", 5)))
+        return [round(start * (mult ** i), 2) for i in range(steps_count)]
+
     if CFG.get("adaptive_martingale", False):
         start = float(CFG.get("geometric_start_bet", 1.0))
         return [round(start * (CFG.get("adaptive_multiplier", 1.3) ** i), 2)
@@ -72,12 +121,26 @@ def get_martingale_steps(balance: float, double_mode: bool = False) -> List[floa
 def calc_drawdown_threshold(
     ref_balance: float,
     balance: Optional[float] = None,
-    double_mode: bool = False
+    double_mode: bool = False,
+    bet_mode: Optional[str] = None,
 ) -> Tuple[float, float, str]:
+    """
+    RU: Расчет максимального лимита просадки и критического порога баланса.
+        В режиме 'usd' / 'risk':
+            Сумма полного риска серии мартингейла + 30% буфер (на отыгрыш).
+            Для 13 шагов x1.3: риск 97.63 + 30% = 126.92.
+            При Ref=200: порог = 200 - 126.92 = 73.08.
+            При Ref=220: порог = 220 - 126.92 = 93.08.
+        В режиме 'percent':
+            Процентная просадка от Ref (для крупных балансов).
+            Порог = Ref * (1 - max_drawdown_percent / 100).
+    EN: Calculate drawdown limit and balance threshold.
+    Returns: (max_drawdown_limit, drawdown_threshold, mode_description)
+    """
     mode = CFG.get("drawdown_mode", "usd")
 
     if mode in ("usd", "risk"):
-        steps = get_martingale_steps(ref_balance, double_mode=double_mode)
+        steps = get_martingale_steps(ref_balance, double_mode=double_mode, bet_mode=bet_mode)
         total_risk = round(sum(steps), 2)
         buffer_pct = float(CFG.get("drawdown_buffer_percent", 30.0))
         max_limit = round(total_risk * (1.0 + buffer_pct / 100.0), 2)
@@ -100,6 +163,14 @@ def calc_take_profit_target(
     start_balance: float,
     cfg: Optional[dict] = None
 ) -> Tuple[Optional[float], str]:
+    """
+    RU: Расчет целевого профита в USD и текстовое описание.
+        Параметры:
+        - take_profit_usd: фиксированная сумма профита в $ (0 = выкл/бесконечность).
+        - take_profit_percent: процент профита от стартового баланса (0 = выкл).
+    EN: Compute session take profit target in USD and descriptive string.
+    Returns: (target_profit_usd, description_str)
+    """
     c = cfg if cfg is not None else CFG
     tp_usd = float(c.get("take_profit_usd", 0.0) or 0.0)
     tp_pct = float(c.get("take_profit_percent", 0.0) or 0.0)
@@ -121,6 +192,7 @@ def calc_take_profit_target(
 
 
 def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List[float]:
+    """RU: Классический расчет ступеней мартингейла. / EN: Legacy classic martingale step calculation."""
     _mm = CFG.get("martingale_mode", "classic")
     if _mm == "geometric":
         _mult = float(CFG.get("geometric_multiplier", 1.3))
@@ -182,6 +254,11 @@ def _old_get_martingale_steps(balance: float, double_mode: bool = False) -> List
     return base_steps
 
 
+# =====================================================================
+# [DeepSeek / Исходный код]
+# RU: Открытие ордера с контролем live payout и адаптивной экспирацией.
+# EN: Raw deal execution with real-time payout double check and adaptive duration.
+# =====================================================================
 async def _open_deal_raw(client, p: str, step_idx: int, sig: str, steps: list, stopper, entry_price: float = 0, state=None) -> Optional[dict]:
     try:
         bet = steps[step_idx] if (isinstance(steps, list) and 0 <= step_idx < len(steps)) else (steps[0] if steps else 1.0)
@@ -242,6 +319,11 @@ async def _open_deal_raw(client, p: str, step_idx: int, sig: str, steps: list, s
         return None
 
 
+# =====================================================================
+# [DeepSeek / Исходный код]
+# RU: Безопасный запрос исхода сделки по ID с защитой от зависания таймаутом.
+# EN: Safe win checking by trade ID with 5.0s timeout guard.
+# =====================================================================
 async def check_win_safe(client, trade_id: str) -> Optional[dict]:
     try:
         result = await asyncio.wait_for(client.check_win(trade_id), timeout=5.0)
@@ -253,6 +335,7 @@ async def check_win_safe(client, trade_id: str) -> Optional[dict]:
 
 
 async def _wait_close(deal: dict, stopper, state=None, client=None):
+    """RU: Ожидание экспирации и фиксация результата. / EN: Wait for deal expiration and record outcome."""
     last_open_time = deal["open_time"]
     _exp_wait = deal.get("expiration", CFG["expiration"])
     remaining = max(0, _exp_wait - (time.time() - last_open_time)) + 5
@@ -284,6 +367,7 @@ async def _wait_close(deal: dict, stopper, state=None, client=None):
 
 
 async def _check_first_30s(client, pair: str, signal: str, entry_price: float):
+    """RU: Промежуточный экспресс-чек на 30-й секунде. / EN: T+30s interim momentum check."""
     try:
         current_price = await get_current_price_from_forming_candle(client, pair)
         if current_price is None:
@@ -307,6 +391,11 @@ async def _check_first_30s(client, pair: str, signal: str, entry_price: float):
         return "STEP2_NOW"
 
 
+# =====================================================================
+# [DeepSeek / Исходный код] + [Arena.ai Agent / Анализ перед сделкой]
+# RU: Вход 1-й ступени и промежуточные шаги с обязательным анализом.
+# EN: Step 1 entry and intermediate steps with mandatory technical analysis.
+# =====================================================================
 async def _open_step_1(client, pair: str, signal: str, entry_price: float,
                         steps: list, stopper, state=None):
     pass_number = 0
@@ -465,6 +554,7 @@ async def _open_step_analysis(client, pair: str, signal: str, entry_price: float
 
 
 async def _open_step_chase(client, pair: str, signal: str, steps: list, stopper, state=None, entry_price: float = 0, step_idx: int = 1):
+    """RU: Быстрый догон при чистом мартингейле. / EN: Fast chase step for pure martingale."""
     pair, changed, ok = await _ensure_good_payout(client, pair, f"{step_idx+1}-я", state, stopper)
     if not ok:
         return pair, None
@@ -583,6 +673,7 @@ async def _open_step_7(client, pair: str, signal: str, steps: list, stopper,
 
 
 async def _open_step_loop(client, pair: str, steps: list, stopper, state, step_idx: int, step_name: str, wait_candle: bool = False):
+    """RU: Унифицированный цикл входа в ступень. / EN: Unified step analysis and entry loop."""
     pass_number = 0
     pairs_tried = 0
     max_pairs = len(state.pairs) if state else 20
@@ -654,14 +745,27 @@ async def _open_step_loop(client, pair: str, steps: list, stopper, state, step_i
         return pair, deal
 
 
+# =====================================================================
+# [Arena.ai Agent / Адаптивная лестница] + [DeepSeek / Классическая серия]
+# RU: Выполнение серии ставок: адаптивная лестница x1.3 (с двунаправленным
+#     шагом и сбросом при профите) либо классическая серия догонов.
+# EN: Series execution orchestrator: bidirectional adaptive ladder x1.3
+#     (step rollback on win, advance on loss) or classic multi-step martingale.
+# =====================================================================
 async def run_martingale_series(client, pair: str, signal: str, stopper: StopChecker, state, entry_price: float = 0) -> bool:
     try:
         B_start = float(await client.balance())
     except Exception:
         return False
 
-    _adaptive = CFG.get("adaptive_martingale", False)
+    bm = str(CFG.get("bet_mode") or CFG.get("money_management_mode") or "").lower()
+    _adaptive = (bm in ("compensation", "компенсация")) or (not bm and CFG.get("adaptive_martingale", False))
 
+    # -----------------------------------------------------------------
+    # [Arena.ai Agent / Патч: Лестница x1.3]
+    # RU: Адаптивный геометрический мартингейл (Лестница d'Alembert x1.3)
+    # EN: Adaptive geometric martingale ladder (d'Alembert x1.3 scaling)
+    # -----------------------------------------------------------------
     if _adaptive and state is not None:
         _start_bet = float(CFG.get("geometric_start_bet", 1.0))
         _max_steps = int(CFG.get("adaptive_max_steps", 13))
@@ -710,6 +814,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
         if stopper.requested():
             return False
 
+        # RU: Гарантированный сброс кэша свечей по паре после закрытия сделки
         try:
             from market_data import clear_candles_cache
             clear_candles_cache(pair)
@@ -738,6 +843,8 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 is_win = False
                 deal_profit = -cur_bet
 
+        # RU: Фиксируем сделку в статистике состояния строго один раз
+        # EN: Record trade outcome into session state exactly once
         if state is not None:
             state.record_trade(is_win=is_win, attempt=cur_step, is_tie=is_tie, pair=pair)
 
@@ -759,6 +866,8 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             state.adaptive_series_trades += 1
             state.last_delta = win_profit
 
+            # RU: Если совокупный профит серии положителен — серия закрыта WIN, сброс на шаг 1
+            # EN: If cumulative series PnL > threshold -> series closed as WIN, reset to step 1
             if state.adaptive_series_pnl >= _threshold:
                 logger.info(
                     f"🏆 [ADAPTIVE] СЕРИЯ ВЫИГРАНА! Сделок: {state.adaptive_series_trades}, "
@@ -770,6 +879,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 state.adaptive_series_trades = 0
                 return True
             else:
+                # RU: Проверка достижения Take Profit внутри незавершённой серии
                 if getattr(state, "start_balance", 0.0) > 0:
                     tp_target, _ = calc_take_profit_target(state.start_balance, CFG)
                     if tp_target is not None:
@@ -808,9 +918,12 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             state.adaptive_step += 1
 
             if state is not None:
+                # ВАЖНО: state.record_trade() уже учёл этот убыток в pair_consecutive_losses и global_consecutive_losses!
+                # Повторный инкремент исключён.
                 p_losses = state.pair_consecutive_losses.get(pair, 0)
                 g_losses = state.global_consecutive_losses
 
+                # 1. Принудительная смена пары после 2-х минусов подряд на одной паре
                 if p_losses >= 2:
                     logger.warning(
                         f"⚠️ [РОТАЦИЯ] На паре {pair} получено {p_losses} минуса подряд! "
@@ -820,6 +933,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                     state.mark_bad_pair(pair, minutes=10)
                     state.change_pair(reason=f"2 минуса подряд на {pair}")
 
+                # 2. Глобальная пауза при 4-х минусах подряд
                 max_consec_losses = int(CFG.get("pause_after_consecutive_losses", 4))
                 pause_min = float(CFG.get("pause_duration_minutes", 30))
                 if max_consec_losses > 0 and g_losses >= max_consec_losses:
@@ -846,6 +960,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                 state.adaptive_series_trades = 0
                 return False
             else:
+                # 3. Сброс ставки к $1.00 при шаге > reset_bet_after_losses
                 if _reset_bet_after > 0 and state.adaptive_step > _reset_bet_after:
                     state.adaptive_bet = _start_bet
                     logger.warning(
@@ -861,6 +976,11 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                     )
                 return None
 
+    # -----------------------------------------------------------------
+    # [DeepSeek / Исходный код: Классический мартингейл]
+    # RU: Классическая серия Мартингейла со ступенями догона
+    # EN: Classic Martingale sequence with configured multiplier steps
+    # -----------------------------------------------------------------
     steps = get_martingale_steps(B_start, double_mode=getattr(state, "double_mode_active", False))
     if state is not None:
         state.last_steps = steps
@@ -947,6 +1067,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             state.record_trade(is_win=is_win, attempt=step_num, is_tie=is_tie, pair=current_pair)
             state.last_delta = delta
 
+        # RU: Проверка Take Profit внутри классической серии
         if state is not None and getattr(state, "start_balance", 0.0) > 0:
             tp_target, _ = calc_take_profit_target(state.start_balance, CFG)
             if tp_target is not None and (B_now - state.start_balance) >= tp_target:
@@ -967,9 +1088,11 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
             return None
         else:
             if state is not None:
+                # ВАЖНО: state.record_trade() уже учёл этот убыток. Никаких повторных инкрементов!
                 p_losses = state.pair_consecutive_losses.get(current_pair, 0)
                 g_losses = state.global_consecutive_losses
 
+                # 1. Принудительная смена пары после 2-х минусов подряд на одной паре
                 if p_losses >= 2:
                     logger.warning(
                         f"⚠️ [РОТАЦИЯ] На паре {current_pair} получено {p_losses} минуса подряд! "
@@ -980,6 +1103,7 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
                     state.change_pair(reason=f"2 минуса подряд на {current_pair}")
                     current_pair = state.current_pair()
 
+                # 2. Глобальная пауза при 4-х минусах подряд
                 max_consec_losses = int(CFG.get("pause_after_consecutive_losses", 4))
                 pause_min = float(CFG.get("pause_duration_minutes", 30))
                 if max_consec_losses > 0 and g_losses >= max_consec_losses:
@@ -1000,6 +1124,11 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
     return False
 
 
+# =====================================================================
+# [DeepSeek / Исходный код: Режим усреднения]
+# RU: Серия усреднения цены внутри формирующейся 1м свечи.
+# EN: Intra-bar price averaging series within live 1m forming candle.
+# =====================================================================
 async def run_averaging_series(client, pair: str, signal: str, stopper: StopChecker, state, entry_price: float = 0) -> bool:
     try:
         B_start = await _safe_get_balance(client)

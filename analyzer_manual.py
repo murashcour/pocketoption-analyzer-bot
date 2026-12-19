@@ -31,7 +31,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from BinaryOptionsToolsV2 import PocketOptionAsync
+try:
+    from BinaryOptionsToolsV2 import PocketOptionAsync
+except ImportError:
+    PocketOptionAsync = None
 
 # =====================================================================
 # [Arena.ai Agent / Модульный импорт компонентов бота]
@@ -107,7 +110,11 @@ DEFAULT_OTC_PAIRS = [
 class ManualTraderState:
     """RU: Состояние советника и торговой сессии. / EN: Manual session trader state."""
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: Optional[dict] = None, **kwargs):
+        if cfg is None:
+            cfg = {}
+        cfg = dict(cfg)
+        cfg.update(kwargs)
         self.cfg = cfg
         self.start_balance = 0.0
         self.current_balance = 0.0
@@ -122,11 +129,33 @@ class ManualTraderState:
         self.series_losses = 0
         self.wins_by_attempt: Dict[int, int] = {i: 0 for i in range(1, 14)}
 
-        # Параметры адаптивной лестницы x1.3
-        self.adaptive_enabled = bool(cfg.get("adaptive_martingale", True))
-        self.start_bet = float(cfg.get("geometric_start_bet", 1.0))
-        self.multiplier = float(cfg.get("adaptive_multiplier", 1.3))
-        self.max_steps = int(cfg.get("adaptive_max_steps", 13))
+        # Режим мани-менеджмента (Money Management Mode):
+        # 1. 'compensation' - Догон на компенсацию (лестница с шагом и коэффициентом, откат на 1 шаг назад при WIN)
+        # 2. 'martingale'   - Классический мартингейл (умножение на коэффициент, сброс на шаг 1 при любом WIN)
+        # 3. 'flat'         - Фикса (фиксированная ставка без догона, шаг всегда 1)
+        raw_mode = str(cfg.get("bet_mode") or cfg.get("money_management_mode") or "").strip().lower()
+        if raw_mode in ("flat", "фикса", "fixed"):
+            self.bet_mode = "flat"
+        elif raw_mode in ("martingale", "мартингейл", "classic"):
+            self.bet_mode = "martingale"
+        elif raw_mode in ("compensation", "компенсация", "adaptive"):
+            self.bet_mode = "compensation"
+        else:
+            self.bet_mode = "compensation" if cfg.get("adaptive_martingale", True) else "martingale"
+
+        self.start_bet = float(cfg.get("geometric_start_bet", cfg.get("fixed_bet", 1.0)))
+
+        if self.bet_mode == "compensation":
+            self.multiplier = float(cfg.get("adaptive_multiplier", cfg.get("bet_multiplier", 1.3)))
+            self.max_steps = int(cfg.get("adaptive_max_steps", cfg.get("bet_max_steps", 13)))
+        elif self.bet_mode == "martingale":
+            self.multiplier = float(cfg.get("martingale_multiplier", cfg.get("bet_multiplier", 2.0)))
+            self.max_steps = int(cfg.get("martingale_steps_count", cfg.get("bet_max_steps", 5)))
+        else:  # flat
+            self.multiplier = 1.0
+            self.max_steps = 1
+
+        self.adaptive_enabled = (self.bet_mode != "flat")
         self.profit_threshold = float(cfg.get("adaptive_profit_threshold", 0.01))
 
         self.cur_step = 1
@@ -148,17 +177,28 @@ class ManualTraderState:
         }
         self.write_hud()
 
+    def get_bet_mode_label(self) -> str:
+        """RU: Человекопонятное название активного режима ставок."""
+        if self.bet_mode == "flat":
+            return f"Фикса (${self.start_bet:.2f})"
+        elif self.bet_mode == "martingale":
+            return f"Мартингейл (до {self.max_steps} ст., x{self.multiplier:.2f})"
+        else:
+            return f"Догон на компенсацию (до {self.max_steps} ст., x{self.multiplier:.2f})"
+
     def get_bet(self) -> float:
-        """RU: Текущая ставка по лестнице. / EN: Current recommended bet for step."""
-        if not self.adaptive_enabled:
+        """RU: Текущая ставка по выбранному режиму мани-менеджмента."""
+        if self.bet_mode == "flat":
             return round(self.start_bet, 2)
         bet = self.start_bet * (self.multiplier ** (self.cur_step - 1))
         return round(bet, 2)
 
     def on_win(self, payout_pct: float) -> Tuple[float, bool]:
         """
-        RU: Обработка победы (+). Откат на 1 шаг; сброс серии при PnL >= threshold.
-        EN: Process winning deal (+). Rollback 1 step; reset series if PnL >= threshold.
+        RU: Обработка победы (+).
+            - 'flat': сброс серии в шаг 1.
+            - 'martingale': сброс в шаг 1 при любой победе (серия полностью выиграна).
+            - 'compensation': откат на 1 шаг назад; сброс серии при PnL >= threshold.
         """
         bet = self.get_bet()
         profit = round(bet * (payout_pct / 100.0), 2)
@@ -168,38 +208,50 @@ class ManualTraderState:
         self.wins_by_attempt[prev_step] = self.wins_by_attempt.get(prev_step, 0) + 1
 
         series_reset = False
-        if not self.adaptive_enabled or self.series_pnl >= self.profit_threshold:
+        if self.bet_mode in ("flat", "martingale"):
             self.series_wins += 1
             self.cur_step = 1
             self.cur_bet = self.start_bet
             self.series_pnl = 0.0
             series_reset = True
-        else:
-            self.cur_step = max(1, self.cur_step - 1)
-            self.cur_bet = self.get_bet()
+        else:  # compensation
+            if self.series_pnl >= self.profit_threshold:
+                self.series_wins += 1
+                self.cur_step = 1
+                self.cur_bet = self.start_bet
+                self.series_pnl = 0.0
+                series_reset = True
+            else:
+                self.cur_step = max(1, self.cur_step - 1)
+                self.cur_bet = self.get_bet()
 
         self.write_hud()
         return profit, series_reset
 
     def on_loss(self) -> Tuple[float, bool]:
         """
-        RU: Обработка поражения (-). Подъем на 1 шаг до max_steps.
-        EN: Process losing deal (-). Advance 1 step up to max_steps boundary.
+        RU: Обработка поражения (-).
+            - 'flat': ставка не растет (шаг остается 1).
+            - 'martingale' / 'compensation': подъем на 1 шаг до max_steps.
         """
         bet = self.get_bet()
         self.losses += 1
         self.series_pnl = round(self.series_pnl - bet, 2)
 
         series_failed = False
-        self.cur_step += 1
-        if self.cur_step > self.max_steps:
-            self.series_losses += 1
+        if self.bet_mode == "flat":
             self.cur_step = 1
             self.cur_bet = self.start_bet
-            self.series_pnl = 0.0
-            series_failed = True
         else:
-            self.cur_bet = self.get_bet()
+            self.cur_step += 1
+            if self.cur_step > self.max_steps:
+                self.series_losses += 1
+                self.cur_step = 1
+                self.cur_bet = self.start_bet
+                self.series_pnl = 0.0
+                series_failed = True
+            else:
+                self.cur_bet = self.get_bet()
 
         self.write_hud()
         return bet, series_failed
@@ -246,6 +298,10 @@ class ManualTraderState:
             "loss_trades": self.losses,
             "skips": self.skips,
             "strategy": self.strategy_mode,
+            "bet_mode": self.bet_mode,
+            "bet_mode_label": self.get_bet_mode_label(),
+            "bet_multiplier": self.multiplier,
+            "bet_max_steps": self.max_steps,
             "adaptive_step": self.cur_step,
             "adaptive_bet": self.get_bet(),
             "adaptive_series_pnl": round(self.series_pnl, 2),
@@ -256,6 +312,9 @@ class ManualTraderState:
             "last_deal_signal_text": getattr(self, "last_deal_info", {}).get("signal_text", ""),
             "last_deal_expiration": getattr(self, "last_deal_info", {}).get("expiration_sec", self.deal_duration_sec),
             "waiting_outcome": getattr(self, "last_deal_info", {}).get("waiting_outcome", False),
+            "signal_ts": getattr(self, "last_deal_info", {}).get("signal_ts", 0.0),
+            "countdown_sec": getattr(self, "last_deal_info", {}).get("countdown_sec", 0),
+            "last_deal_bet": getattr(self, "last_deal_info", {}).get("bet", self.get_bet()),
         }
         try:
             HUD_MANUAL_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -437,14 +496,23 @@ def extract_active_signal(
     return "CALL"
 
 
-def wait_expiration_countdown(duration_sec: int, pair: str = "", signal: str = "") -> bool:
+def wait_expiration_countdown(
+    duration_sec: int,
+    pair: str = "",
+    signal: str = "",
+    state: Optional["ManualTraderState"] = None
+) -> bool:
     """
-    RU: Обратный отсчет экспирации. Нажатие Enter или отправка действия из Web-панели завершает ожидание досрочно.
-    EN: Expiration countdown. Bypassed by Enter or Web Panel manual action.
+    RU: Обратный отсчет экспирации. Записывает информацию об активной сделке в hud_manual.json
+        сразу при старте отсчёта и на каждом тике. Нажатие Enter или отправка действия из Web-панели
+        завершает ожидание досрочно.
+    EN: Expiration countdown. Writes active trade info to hud_manual.json on start and each tick.
+        Bypassed by Enter or Web Panel manual action.
     """
     if duration_sec <= 0:
         return False
 
+    sig_text = "ВВЕРХ (CALL)" if signal in ("CALL", "ВВЕРХ") else ("ВНИЗ (PUT)" if signal in ("PUT", "ВНИЗ") else str(signal))
     sig_info = ""
     if signal:
         if signal in ("CALL", "ВВЕРХ"):
@@ -454,20 +522,49 @@ def wait_expiration_countdown(duration_sec: int, pair: str = "", signal: str = "
         else:
             sig_info = f" | {YELLOW}{BOLD}{signal}{RESET}"
 
+    now_start = time.time()
+    if state is not None:
+        state.last_deal_info = {
+            "pair": pair,
+            "signal": signal,
+            "signal_text": sig_text,
+            "expiration_sec": duration_sec,
+            "waiting_outcome": True,
+            "bet": state.get_bet(),
+            "step": state.cur_step,
+            "signal_ts": now_start,
+            "countdown_sec": duration_sec,
+        }
+        state.write_hud()
+
     pair_info = f" {CYAN}{BOLD}{pair}{RESET}" if pair else ""
     print(f"\n⏳ Ожидание экспирации сделки{pair_info}{sig_info} ({duration_sec} сек)...")
     print(f"{GRAY}   (Вы можете нажать Enter или кнопку в Web-панели для досрочного ввода результата){RESET}")
     start = time.time()
+    last_hud_tick = start
 
     while True:
         elapsed = time.time() - start
         remaining = int(duration_sec - elapsed)
+
+        # Регулярный тик HUD (каждую секунду)
+        now_cur = time.time()
+        if state is not None and (now_cur - last_hud_tick >= 1.0 or remaining <= 0):
+            state.last_deal_info["countdown_sec"] = max(0, remaining)
+            state.last_deal_info["waiting_outcome"] = True
+            state.write_hud()
+            last_hud_tick = now_cur
+
         if remaining <= 0:
             sys.stdout.write(f"\r   [{GREEN}{'█'*20}{RESET}] 00:00 — {BOLD}Экспирация завершена!{RESET}                     \n\n")
             sys.stdout.flush()
             # Звуковой сигнал терминала
             sys.stdout.write("\a")
             sys.stdout.flush()
+            if state is not None:
+                state.last_deal_info["countdown_sec"] = 0
+                state.last_deal_info["waiting_outcome"] = True
+                state.write_hud()
             return False
 
         mins, secs = divmod(remaining, 60)
@@ -481,6 +578,10 @@ def wait_expiration_countdown(duration_sec: int, pair: str = "", signal: str = "
         if MANUAL_ACTION_FILE.exists():
             sys.stdout.write(f"\r   ⏩ {YELLOW}Команда получена из Web-панели, досрочный переход к результату.{RESET}                  \n\n")
             sys.stdout.flush()
+            if state is not None:
+                state.last_deal_info["countdown_sec"] = max(0, remaining)
+                state.last_deal_info["waiting_outcome"] = True
+                state.write_hud()
             return True
 
         # Проверка нажатия Enter без блокировки (только если stdin интерактивен)
@@ -491,6 +592,10 @@ def wait_expiration_countdown(duration_sec: int, pair: str = "", signal: str = "
                     sys.stdin.readline()
                     sys.stdout.write(f"\r   ⏩ {YELLOW}Таймер пропущен пользователем.{RESET}                              \n\n")
                     sys.stdout.flush()
+                    if state is not None:
+                        state.last_deal_info["countdown_sec"] = max(0, remaining)
+                        state.last_deal_info["waiting_outcome"] = True
+                        state.write_hud()
                     return True
             except Exception:
                 time.sleep(0.5)
@@ -612,7 +717,10 @@ def print_signal_card(
 
     lines.append(line_box(f"{BOLD}ПАРАМЕТРЫ ВХОДА (ОТКРЫВАЙ ВРУЧНУЮ):{RESET}", W))
     lines.append(line_box(f"👉 Экспирация:   {BOLD}{YELLOW}{exp_str}{RESET} (1м/2м/3м на ваш выбор)", W))
-    lines.append(line_box(f"👉 Ставка:       {BOLD}{GREEN}${bet:.2f}{RESET} (Шаг {state.cur_step}/{state.max_steps}, x{state.multiplier})", W))
+    if state.bet_mode == "flat":
+        lines.append(line_box(f"👉 Ставка:       {BOLD}{GREEN}${bet:.2f}{RESET} (Фикса, без догона)", W))
+    else:
+        lines.append(line_box(f"👉 Ставка:       {BOLD}{GREEN}${bet:.2f}{RESET} (Шаг {state.cur_step}/{state.max_steps}, x{state.multiplier}) [{state.bet_mode}]", W))
     if state.series_pnl != 0.0:
         lines.append(line_box(f"👉 PnL серии:    {state.series_pnl:+.2f}$ (сброс в шаг 1 при > 0)", W))
     lines.append(sep)
@@ -685,6 +793,7 @@ def prompt_trade_outcome(
     bet_val = state.get_bet()
 
     # Записываем в hud_manual.json информацию об активной сделке
+    prev_sig_ts = getattr(state, "last_deal_info", {}).get("signal_ts", 0.0) or time.time()
     state.last_deal_info = {
         "pair": pair,
         "signal": signal,
@@ -692,7 +801,9 @@ def prompt_trade_outcome(
         "expiration_sec": expiration_sec,
         "waiting_outcome": True,
         "bet": bet_val,
-        "step": state.cur_step
+        "step": state.cur_step,
+        "signal_ts": prev_sig_ts,
+        "countdown_sec": 0,
     }
     state.write_hud()
 
@@ -788,6 +899,94 @@ def prompt_trade_outcome(
 
 
 # =====================================================================
+# [Arena.ai Agent / Выбор дальнейшего действия после анализа]
+# RU: Ожидание выбора [r] повторить / [n] другая пара / [q] выход.
+# EN: Await choice [r] repeat / [n] next pair / [q] quit with IPC & stdin fallback.
+# =====================================================================
+def prompt_next_choice(
+    prompt_msg: str = f"{BOLD}👉 Выбор ([Enter/r] Повторить / [n] другая пара / [q] выход): {RESET}",
+    default: str = "r",
+    timeout_sec: Optional[float] = None
+) -> str:
+    """
+    RU: Ожидание выбора действия ([r] повторить / [n] другая пара / [q] выход).
+        Сначала проверяет manual_action.txt (команда из Web-панели).
+        Делает fallback на input() только если manual_action.txt пуст и stdin интерактивен.
+    EN: Await user choice (r = repeat, n = next pair, q = quit).
+        Reads manual_action.txt first. Falls back to input() only if file empty and stdin interactive.
+    """
+    print(prompt_msg, end="", flush=True)
+
+    start_time = time.time()
+    stdin_closed = False
+    while True:
+        # 1. Проверяем команду из Web-панели (manual_action.txt)
+        web_action = check_manual_action_file()
+        if web_action:
+            web_action = web_action.strip().lower()
+            if web_action in ("r", "repeat", "повторить", "повтор"):
+                print(f"{BOLD}r{RESET} (Повторить анализ)")
+                sys.stdout.flush()
+                return "r"
+            elif web_action in ("n", "next", "другая", "другая пара", "след"):
+                print(f"{BOLD}n{RESET} (Выбрать другую пару)")
+                sys.stdout.flush()
+                return "n"
+            elif web_action in ("q", "quit", "exit", "выход"):
+                print(f"{BOLD}q{RESET} (Выход в меню)")
+                sys.stdout.flush()
+                return "q"
+
+        # 2. Fallback на stdin, если доступен интерактивный терминал
+        if not stdin_closed and sys.stdin.isatty():
+            try:
+                r, _, _ = select.select([sys.stdin], [], [], 0.3)
+                if r:
+                    line = sys.stdin.readline()
+                    if not line:  # EOF
+                        stdin_closed = True
+                    else:
+                        ans = line.strip().lower()
+                        if not ans:
+                            return default
+                        if ans in ("r", "repeat", "повтор", "повторить", "1"):
+                            return "r"
+                        if ans in ("n", "next", "другая", "след", "2"):
+                            return "n"
+                        if ans in ("q", "quit", "exit", "выход"):
+                            return "q"
+                        return ans
+            except Exception:
+                stdin_closed = True
+        elif not stdin_closed:
+            try:
+                r, _, _ = select.select([sys.stdin], [], [], 0.1)
+                if r:
+                    line = sys.stdin.readline()
+                    if not line:
+                        stdin_closed = True
+                    elif line.strip():
+                        ans = line.strip().lower()
+                        if ans in ("r", "repeat", "повтор", "повторить", "1"):
+                            return "r"
+                        if ans in ("n", "next", "другая", "след", "2"):
+                            return "n"
+                        if ans in ("q", "quit", "exit", "выход"):
+                            return "q"
+                        return ans
+            except Exception:
+                stdin_closed = True
+
+        # 3. Проверка таймаута (если задан)
+        if timeout_sec is not None and (time.time() - start_time) >= timeout_sec:
+            print(f"\n⏳ Таймаут ({timeout_sec}с). Выбор по умолчанию: {default}")
+            sys.stdout.flush()
+            return default
+
+        time.sleep(0.2)
+
+
+# =====================================================================
 # [Arena.ai Agent / Получение списка пар-кандидатов]
 # RU: Сбор пар с проверкой доходности, черного списка и календаря новостей.
 # EN: Asset candidate discovery verifying payout cutoffs, blacklists, and news filter.
@@ -865,17 +1064,22 @@ async def mode_manual_pair(client, state: ManualTraderState, initial_pair: Optio
             print("   Введите символ (напр. EURUSD_otc, GBPUSD_otc или eurusd)")
             print("   Или введите 'list' для просмотра пар, 'q' для выхода в меню")
             print("=" * 60)
-            try:
-                user_input = input("👉 Пара: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                break
+            if sys.stdin.isatty():
+                try:
+                    user_input = input("👉 Пара: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
 
-            if not user_input or user_input.lower() in ("q", "quit", "exit"):
-                break
-            if user_input.lower() == "list":
-                cmd_show_pairs_table(state)
-                continue
-            pair = normalize_pair(user_input)
+                if not user_input or user_input.lower() in ("q", "quit", "exit"):
+                    break
+                if user_input.lower() == "list":
+                    cmd_show_pairs_table(state)
+                    continue
+                pair = normalize_pair(user_input)
+            else:
+                cand = await get_candidate_pairs(client, state)
+                pair = cand[0] if cand else "EURUSD_otc"
+                print(f"👉 Выбор пары по умолчанию: {pair}")
 
         payout = await check_payout(client, pair)
         if payout is None:
@@ -901,7 +1105,7 @@ async def mode_manual_pair(client, state: ManualTraderState, initial_pair: Optio
             sig = extract_active_signal(results, state.strategy_mode)
 
             # 1. Ждем таймер экспирации (если задан)
-            wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig)
+            wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig, state=state)
 
             # 2. Блокирующая пауза до явного указания результата пользователем
             outcome = prompt_trade_outcome(pair, state, payout, signal=sig, expiration_sec=state.deal_duration_sec)
@@ -909,35 +1113,50 @@ async def mode_manual_pair(client, state: ManualTraderState, initial_pair: Optio
                 break
 
             print("\nЧто делать дальше?")
-            if sys.stdin.isatty():
-                print(f"   [Enter / r] Повторить анализ на {pair}")
-                print(f"   [n] Выбрать другую пару")
-                print(f"   [q] Выход в главное меню")
-                try:
-                    nxt = input("👉 Выбор: ").strip().lower()
-                except (EOFError, KeyboardInterrupt):
-                    break
+            print(f"   [Enter / r] Повторить анализ на {pair}")
+            print(f"   [n] Выбрать другую пару")
+            print(f"   [q] Выход в главное меню")
+            nxt = prompt_next_choice(f"{BOLD}👉 Выбор ([Enter/r] Повторить / [n] другая пара / [q] выход): {RESET}", default="r")
 
-                if nxt == "n":
+            if nxt == "r":
+                print(f"🔄 Повторяю анализ на {pair}...\n")
+                continue
+            elif nxt == "n":
+                cand_pairs = await get_candidate_pairs(client, state)
+                if cand_pairs:
+                    if pair in cand_pairs:
+                        cur_i = cand_pairs.index(pair)
+                        pair = cand_pairs[(cur_i + 1) % len(cand_pairs)]
+                    else:
+                        pair = cand_pairs[0]
+                else:
                     pair = None
-                elif nxt == "q":
-                    break
-            else:
-                cmd = check_manual_action_file()
-                if cmd == "q":
-                    break
-                await asyncio.sleep(2)
+                print(f"🔀 Переход к следующей паре: {BOLD}{pair}{RESET}\n")
+                continue
+            elif nxt == "q":
+                break
         else:
             print(f"⏸ {GRAY}Сигнала нет. Выберите действие:{RESET}")
             print(f"   [Enter / r] Перепроверить {pair} на следующей свече")
             print(f"   [n] Выбрать другую пару")
             print(f"   [q] Выход в меню")
-            try:
-                nxt = input("👉 Выбор: ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                break
-            if nxt == "n":
-                pair = None
+            nxt = prompt_next_choice(f"{BOLD}👉 Выбор ([Enter/r] Повторить / [n] другая пара / [q] выход): {RESET}", default="r")
+
+            if nxt == "r":
+                print(f"🔄 Перепроверяю {pair}...\n")
+                continue
+            elif nxt == "n":
+                cand_pairs = await get_candidate_pairs(client, state)
+                if cand_pairs:
+                    if pair in cand_pairs:
+                        cur_i = cand_pairs.index(pair)
+                        pair = cand_pairs[(cur_i + 1) % len(cand_pairs)]
+                    else:
+                        pair = cand_pairs[0]
+                else:
+                    pair = None
+                print(f"🔀 Переход к следующей паре: {BOLD}{pair}{RESET}\n")
+                continue
             elif nxt == "q":
                 break
 
@@ -1001,7 +1220,7 @@ async def mode_auto_scanner(client, state: ManualTraderState):
             sig = extract_active_signal(results, state.strategy_mode)
 
             # 1. Запуск обратного отсчета экспирации (1м, 2м, 3м или сколько задано)
-            wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig)
+            wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig, state=state)
 
             # 2. Пауза до явного указания результата сделки
             outcome = prompt_trade_outcome(pair, state, payout, signal=sig, expiration_sec=state.deal_duration_sec)
@@ -1012,23 +1231,18 @@ async def mode_auto_scanner(client, state: ManualTraderState):
             # - Если WIN: предлагаем остаться на этой паре или продолжить перебор
             # - Если LOSS: автоматически переходим к следующей паре (ротация!)
             if outcome == "+":
-                print("\nСерия выиграла! Переход к следующей паре сканирования...")
-                if sys.stdin.isatty():
-                    print("   [Enter / c] Продолжить автоперебор")
-                    print("   [s] Остаться на текущей паре")
-                    print("   [q] Выход в главное меню")
-                    try:
-                        r, _, _ = select.select([sys.stdin], [], [], 3.0)
-                        if r:
-                            ans = sys.stdin.readline().strip().lower()
-                            if ans == "s":
-                                idx -= 1  # остаемся на этой же паре
-                            elif ans == "q":
-                                break
-                    except Exception:
-                        pass
+                print("\nСерия выиграла!")
+                print(f"   [Enter / n] Продолжить автоперебор (следующая пара)")
+                print(f"   [r] Повторить анализ на {pair}")
+                print(f"   [q] Выход в главное меню")
+                ans = prompt_next_choice(f"{BOLD}👉 Выбор ([Enter/n] Следующая пара / [r] Повторить / [q] Выход): {RESET}", default="n", timeout_sec=3.0)
+                if ans == "r":
+                    idx -= 1  # остаемся на этой же паре
+                    print(f"🔄 Повтор анализа на текущей паре: {pair}\n")
+                elif ans == "q":
+                    break
                 else:
-                    await asyncio.sleep(1)
+                    print("🔀 Переход к следующей паре сканирования...\n")
             elif outcome == "-":
                 print(f"🔄 Ротация: перехожу к следующей паре (Шаг лестницы: {state.cur_step}, ставка ${state.get_bet():.2f})...\n")
                 await asyncio.sleep(1)
@@ -1120,9 +1334,11 @@ def settings_menu(state: ManualTraderState):
         print(f"1. Активная стратегия:      {BOLD}{state.strategy_mode}{RESET} (SR_CCI / Classic / FlipCore / ALL)")
         print(f"2. Время экспирации сделки: {BOLD}{state.deal_duration_sec} сек{RESET} ({state.deal_duration_sec//60}м {state.deal_duration_sec%60}с)")
         print(f"3. Базовая ставка (Шаг 1):  {BOLD}${state.start_bet:.2f}{RESET}")
-        print(f"4. Адаптивная лестница x1.3:{BOLD}{' ВКЛ' if state.adaptive_enabled else ' ВЫКЛ (Flat)'}{RESET}")
-        print(f"5. Минимальный Payout пар:  {BOLD}{state.min_payout:.0f}%{RESET}")
-        print(f"6. Сбросить текущую серию в Шаг 1 (текущий шаг: {state.cur_step})")
+        print(f"4. Режим мани-менеджмента:  {BOLD}{state.get_bet_mode_label()}{RESET}")
+        print(f"5. Коэффициент умножения:   {BOLD}x{state.multiplier:.2f}{RESET}")
+        print(f"6. Максимум шагов в серии:  {BOLD}{state.max_steps} шагов{RESET}")
+        print(f"7. Минимальный Payout пар:  {BOLD}{state.min_payout:.0f}%{RESET}")
+        print(f"8. Сбросить текущую серию в Шаг 1 (текущий шаг: {state.cur_step})")
         print("b. Назад в главное меню")
         print("=" * 60)
 
@@ -1187,12 +1403,78 @@ def settings_menu(state: ManualTraderState):
                 print("❌ Некорректное число.")
 
         elif choice == "4":
-            state.adaptive_enabled = not state.adaptive_enabled
-            CFG["adaptive_martingale"] = state.adaptive_enabled
+            print("\nВыберите режим мани-менеджмента (ставок):")
+            print("  [1] Догон на компенсацию (адаптивная лестница, откат на шаг назад при WIN)")
+            print("  [2] Мартингейл (умножение на коэффициент, сброс в шаг 1 при любом WIN)")
+            print("  [3] Фикса (фиксированная ставка, без догона)")
+            m_c = input("👉 Выбор: ").strip()
+            if m_c == "1":
+                state.bet_mode = "compensation"
+                state.multiplier = float(CFG.get("adaptive_multiplier", 1.3))
+                state.max_steps = int(CFG.get("adaptive_max_steps", 13))
+                CFG["bet_mode"] = "compensation"
+                CFG["money_management_mode"] = "compensation"
+                CFG["adaptive_martingale"] = True
+            elif m_c == "2":
+                state.bet_mode = "martingale"
+                state.multiplier = float(CFG.get("martingale_multiplier", 2.0))
+                state.max_steps = int(CFG.get("martingale_steps_count", 5))
+                CFG["bet_mode"] = "martingale"
+                CFG["money_management_mode"] = "martingale"
+                CFG["adaptive_martingale"] = False
+            elif m_c == "3":
+                state.bet_mode = "flat"
+                state.multiplier = 1.0
+                state.max_steps = 1
+                CFG["bet_mode"] = "flat"
+                CFG["money_management_mode"] = "flat"
+                CFG["adaptive_martingale"] = False
+
+            state.adaptive_enabled = (state.bet_mode != "flat")
+            state.cur_step = 1
+            state.cur_bet = state.get_bet()
+            state.write_hud()
             save_config()
-            print(f"✅ Адаптивная лестница: {'ВКЛ' if state.adaptive_enabled else 'ВЫКЛ'}")
+            print(f"✅ Режим ставок изменен на: {state.get_bet_mode_label()}")
 
         elif choice == "5":
+            if state.bet_mode == "flat":
+                print("⚠️ В режиме 'Фикса' ставка постоянна (коэффициент не используется).")
+            else:
+                try:
+                    m_val = float(input("Коэффициент умножения шага (напр. 1.3 или 2.0): ").strip())
+                    if m_val >= 1.0:
+                        state.multiplier = m_val
+                        state.cur_bet = state.get_bet()
+                        if state.bet_mode == "compensation":
+                            CFG["adaptive_multiplier"] = m_val
+                        elif state.bet_mode == "martingale":
+                            CFG["martingale_multiplier"] = m_val
+                        save_config()
+                        state.write_hud()
+                        print(f"✅ Коэффициент умножения: x{state.multiplier:.2f}")
+                except ValueError:
+                    print("❌ Некорректное число.")
+
+        elif choice == "6":
+            if state.bet_mode == "flat":
+                print("⚠️ В режиме 'Фикса' ставка всегда делается одним шагом (1 шаг).")
+            else:
+                try:
+                    s_val = int(input("Максимум шагов в серии (напр. 5, 8, 13): ").strip())
+                    if s_val >= 1:
+                        state.max_steps = s_val
+                        if state.bet_mode == "compensation":
+                            CFG["adaptive_max_steps"] = s_val
+                        elif state.bet_mode == "martingale":
+                            CFG["martingale_steps_count"] = s_val
+                        save_config()
+                        state.write_hud()
+                        print(f"✅ Максимум шагов: {state.max_steps}")
+                except ValueError:
+                    print("❌ Некорректное число.")
+
+        elif choice == "7":
             try:
                 p_val = float(input("Минимальный payout в % (напр. 85): ").strip())
                 if 50 <= p_val <= 100:
@@ -1203,7 +1485,7 @@ def settings_menu(state: ManualTraderState):
             except ValueError:
                 print("❌ Некорректное число.")
 
-        elif choice == "6":
+        elif choice == "8":
             state.reset_series()
             print("✅ Серия сброшена к Шагу 1.")
 
@@ -1261,7 +1543,7 @@ async def main_interactive(ssid: str, cfg: dict):
             print(sep)
             print(line_box(f"Стратегия:       {BOLD}{WHITE}{state.strategy_mode}{RESET}", W))
             print(line_box(f"Экспирация:      {YELLOW}{state.deal_duration_sec} сек ({state.deal_duration_sec//60}м){RESET} [выбор 1м/2м/3м]", W))
-            print(line_box(f"Ставка:          {GREEN}${state.get_bet():.2f}{RESET} (Шаг {state.cur_step}/{state.max_steps}, x{state.multiplier})", W))
+            print(line_box(f"Ставка:          {GREEN}${state.get_bet():.2f}{RESET} (Шаг {state.cur_step}/{state.max_steps}, {state.get_bet_mode_label()})", W))
             if state.series_pnl != 0.0:
                 print(line_box(f"PnL серии:       {state.series_pnl:+.2f}$", W))
             print(line_box(f"Баланс:          ${state.current_balance:.2f}  |  PnL: {pnl_col}{pnl:+.2f}${RESET}", W))

@@ -769,6 +769,56 @@ async def handle_manual_status(request: web.Request) -> web.Response:
 
     manual_hud["strategy"] = strat
 
+    # RU: Информация о режиме мани-менеджмента
+    if not manual_hud.get("bet_mode_label"):
+        cfg = load_json_safe(CONFIG_FILE)
+        bm = str(manual_hud.get("bet_mode") or cfg.get("bet_mode") or cfg.get("money_management_mode") or "").lower()
+        if not bm:
+            bm = "compensation" if cfg.get("adaptive_martingale", True) else "martingale"
+
+        if bm in ("flat", "фикса", "fixed"):
+            manual_hud["bet_mode"] = "flat"
+            manual_hud["bet_mode_label"] = f"Фикса (${cfg.get('geometric_start_bet', 1.0):.2f})"
+        elif bm in ("martingale", "мартингейл"):
+            manual_hud["bet_mode"] = "martingale"
+            manual_hud["bet_mode_label"] = f"Мартингейл (до {cfg.get('martingale_steps_count', 5)} ст., x{cfg.get('martingale_multiplier', 2.0):.2f})"
+        else:
+            manual_hud["bet_mode"] = "compensation"
+            manual_hud["bet_mode_label"] = f"Догон на компенсацию (до {cfg.get('adaptive_max_steps', 13)} ст., x{cfg.get('adaptive_multiplier', 1.3):.2f})"
+
+    # RU: Гарантируем поля сделок, винрейта и статуса для интерфейса
+    ws = int(manual_hud.get("total_wins", 0))
+    ls = int(manual_hud.get("total_losses", 0))
+    ts = int(manual_hud.get("total_series", ws + ls))
+    wt = int(manual_hud.get("win_trades", 0))
+    lt = int(manual_hud.get("loss_trades", 0))
+    sk = int(manual_hud.get("skips", 0))
+    tt = int(manual_hud.get("total_trades", wt + lt))
+
+    manual_hud["total_wins"] = ws
+    manual_hud["total_losses"] = ls
+    manual_hud["total_series"] = ts
+    manual_hud["win_trades"] = wt
+    manual_hud["loss_trades"] = lt
+    manual_hud["skips"] = sk
+    manual_hud["total_trades"] = tt
+
+    if "wr_series" not in manual_hud or manual_hud.get("wr_series") is None:
+        manual_hud["wr_series"] = round((ws / ts * 100.0), 1) if ts > 0 else 0.0
+    if "wr_trades" not in manual_hud or manual_hud.get("wr_trades") is None:
+        manual_hud["wr_trades"] = round((wt / tt * 100.0), 1) if tt > 0 else 0.0
+
+    if "waiting_outcome" not in manual_hud:
+        manual_hud["waiting_outcome"] = False
+    if "last_deal_pair" not in manual_hud:
+        manual_hud["last_deal_pair"] = ""
+    if "last_deal_signal" not in manual_hud:
+        manual_hud["last_deal_signal"] = ""
+    if "last_deal_signal_text" not in manual_hud:
+        manual_hud["last_deal_signal_text"] = ""
+    if "last_deal_expiration" not in manual_hud:
+        manual_hud["last_deal_expiration"] = 60
+
     return web.json_response({
         "is_running": pid is not None,
         "pid": pid,
@@ -777,7 +827,7 @@ async def handle_manual_status(request: web.Request) -> web.Response:
 
 
 async def handle_manual_action(request: web.Request) -> web.Response:
-    """RU: Отправка действия (+, -, 0, q) в ручной анализатор."""
+    """RU: Отправка действия (+, -, 0, q, r, n) в ручной анализатор."""
     try:
         body = await request.json()
     except Exception:
@@ -787,10 +837,10 @@ async def handle_manual_action(request: web.Request) -> web.Response:
     canonical = None
     label = ""
 
-    if action in ("+", "1", "w", "win", "плюс"):
+    if action in ("+", "w", "win", "плюс"):
         canonical = "+"
         label = "WIN (+)"
-    elif action in ("-", "2", "l", "loss", "минус"):
+    elif action in ("-", "l", "loss", "минус"):
         canonical = "-"
         label = "LOSS (-)"
     elif action in ("0", "s", "skip", "пропуск", "возврат", "ничья"):
@@ -799,6 +849,19 @@ async def handle_manual_action(request: web.Request) -> web.Response:
     elif action in ("q", "quit", "exit", "выход"):
         canonical = "q"
         label = "Выход (q)"
+    elif action in ("r", "repeat", "повторить", "повтор"):
+        canonical = "r"
+        label = "Повторить (r)"
+    elif action in ("n", "next", "другая", "другая пара", "след", "2"):
+        canonical = "n"
+        label = "Другая пара (n)"
+    elif action == "1":
+        # '1' в терминале может соответствовать WIN или 'Повторить (1)'
+        canonical = "r" if body.get("context") == "choice" else "+"
+        label = "Повторить (r)" if canonical == "r" else "WIN (+)"
+    elif action == "2":
+        canonical = "n"
+        label = "Другая пара (n)"
     else:
         return web.json_response({"success": False, "message": f"Неизвестная команда: '{action}'"}, status=400)
 
@@ -825,6 +888,36 @@ async def handle_manual_start(request: web.Request) -> web.Response:
 
     mode = body.get("mode", "auto")
     pair = body.get("pair", "").strip()
+    bet_mode = body.get("bet_mode")
+    start_bet = body.get("start_bet")
+    multiplier = body.get("multiplier")
+    max_steps = body.get("max_steps")
+
+    # Сохраняем выбранный режим мани-менеджмента в config.json перед запуском
+    if bet_mode or start_bet is not None or multiplier is not None or max_steps is not None:
+        cfg = load_json_safe(CONFIG_FILE)
+        if bet_mode:
+            cfg["bet_mode"] = bet_mode
+            cfg["money_management_mode"] = bet_mode
+            if bet_mode == "compensation":
+                cfg["adaptive_martingale"] = True
+            elif bet_mode in ("martingale", "flat"):
+                cfg["adaptive_martingale"] = False
+        if start_bet is not None:
+            cfg["geometric_start_bet"] = float(start_bet)
+            cfg["fixed_bet"] = float(start_bet)
+        if multiplier is not None:
+            if bet_mode == "martingale":
+                cfg["martingale_multiplier"] = float(multiplier)
+            else:
+                cfg["adaptive_multiplier"] = float(multiplier)
+        if max_steps is not None:
+            if bet_mode == "martingale":
+                cfg["martingale_steps_count"] = int(max_steps)
+            else:
+                cfg["adaptive_max_steps"] = int(max_steps)
+        save_json_safe(CONFIG_FILE, cfg)
+
     py_exec = sys.executable
 
     args = [py_exec, "analyzer_manual.py"]
@@ -1124,6 +1217,59 @@ INDEX_HTML = """<!DOCTYPE html>
       font-size: 14px;
     }
 
+    /* Bright Active Signal Floating Banner */
+    .fixed-signal-banner {
+      position: fixed;
+      top: 90px;
+      right: 24px;
+      max-width: 440px;
+      width: calc(100% - 48px);
+      z-index: 10000;
+      border-radius: 10px;
+      padding: 14px 18px;
+      color: #ffffff;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+      display: none;
+      transition: all 0.3s ease;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    .fixed-signal-banner.call {
+      background: #238636;
+      border: 2px solid #3fb950;
+      animation: signalPulseCall 1.8s infinite;
+    }
+    .fixed-signal-banner.put {
+      background: #da3633;
+      border: 2px solid #f85149;
+      animation: signalPulsePut 1.8s infinite;
+    }
+    @keyframes signalPulseCall {
+      0%, 100% {
+        box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.75), 0 8px 24px rgba(0, 0, 0, 0.6);
+      }
+      50% {
+        box-shadow: 0 0 0 14px rgba(63, 185, 80, 0), 0 8px 28px rgba(0, 0, 0, 0.8);
+      }
+    }
+    @keyframes signalPulsePut {
+      0%, 100% {
+        box-shadow: 0 0 0 0 rgba(248, 81, 73, 0.75), 0 8px 24px rgba(0, 0, 0, 0.6);
+      }
+      50% {
+        box-shadow: 0 0 0 14px rgba(248, 81, 73, 0), 0 8px 28px rgba(0, 0, 0, 0.8);
+      }
+    }
+    @media (max-width: 640px) {
+      .fixed-signal-banner {
+        top: auto;
+        bottom: 20px;
+        right: 12px;
+        left: 12px;
+        width: auto;
+        max-width: none;
+      }
+    }
+
     /* Toast Notification */
     #toast {
       position: fixed;
@@ -1163,6 +1309,26 @@ INDEX_HTML = """<!DOCTYPE html>
   <button class="tab-btn" onclick="switchTab('settings')">⚙️ Настройки (config.json)</button>
   <button class="tab-btn" onclick="switchTab('manual')">🎯 Ручной режим (Manual)</button>
 </nav>
+
+<!-- Яркий плавающий баннер активного сигнала Pocket Option -->
+<div id="fixed-signal-banner" class="fixed-signal-banner">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px;">
+    <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; font-weight: 800; opacity: 0.95;">
+      🎯 АКТИВНЫЙ СИГНАЛ POCKET OPTION
+    </span>
+    <span id="fsb-timer" style="font-size: 12px; font-weight: 800; background: rgba(0,0,0,0.3); padding: 2px 8px; border-radius: 4px;">
+      ⏳ 60 сек
+    </span>
+  </div>
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin: 6px 0;">
+    <div id="fsb-pair" style="font-size: 24px; font-weight: 900; letter-spacing: 0.5px;">EURUSD_otc</div>
+    <div id="fsb-dir" style="font-size: 20px; font-weight: 900;">🟢 ВВЕРХ (CALL)</div>
+  </div>
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-top: 10px; font-size: 14px; border-top: 1px solid rgba(255,255,255,0.25); padding-top: 8px;">
+    <span>⏱ Экспирация: <strong id="fsb-exp">60 сек</strong></span>
+    <span>💵 Ставка: <strong id="fsb-bet">$1.00</strong></span>
+  </div>
+</div>
 
 <main>
   <!-- TAB 1: HUD DASHBOARD -->
@@ -1356,16 +1522,24 @@ INDEX_HTML = """<!DOCTYPE html>
           </select>
         </div>
         <div class="form-group">
-          <label>Базовая ставка адаптива ($):</label>
+          <label>Режим ставок (Money Management):</label>
+          <select id="cfg-bet-mode" class="form-control" onchange="onBetModeChange()">
+            <option value="compensation">Догон на компенсацию (адаптивная лестница)</option>
+            <option value="martingale">Мартингейл (умножение на коэффициент)</option>
+            <option value="flat">Фикса (фиксированная ставка без догона)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label id="lbl-cfg-start-bet">Базовая ставка ($):</label>
           <input id="cfg-start-bet" type="number" step="0.5" class="form-control" value="1.0">
         </div>
-        <div class="form-group">
-          <label>Множитель шага (адаптивный коэффициент):</label>
+        <div id="grp-cfg-mult" class="form-group">
+          <label id="lbl-cfg-mult">Коэффициент умножения шага:</label>
           <input id="cfg-mult" type="number" step="0.05" class="form-control" value="1.3">
         </div>
-        <div class="form-group">
-          <label>Максимум шагов в серии (8 шагов):</label>
-          <input id="cfg-max-steps" type="number" class="form-control" value="8">
+        <div id="grp-cfg-max-steps" class="form-group">
+          <label id="lbl-cfg-max-steps">Максимум шагов в серии:</label>
+          <input id="cfg-max-steps" type="number" class="form-control" value="13">
         </div>
         <div class="form-group">
           <label>Сброс ставки после минусов (0 = отключён):</label>
@@ -1416,6 +1590,28 @@ INDEX_HTML = """<!DOCTYPE html>
           <label>Имя валютной пары (например EURUSD_otc):</label>
           <input id="manual-pair-input" type="text" class="form-control" placeholder="EURUSD_otc">
         </div>
+        <div class="form-group">
+          <label>Режим мани-менеджмента:</label>
+          <select id="manual-bet-mode-select" class="form-control" onchange="onManualBetModeChange()">
+            <option value="compensation">Догон на компенсацию (с шагом и коэф)</option>
+            <option value="martingale">Мартингейл (с шагом и коэф)</option>
+            <option value="flat">Фикса (фиксированная ставка)</option>
+          </select>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px;" id="manual-bet-params-grid">
+          <div class="form-group" style="margin-bottom:0;">
+            <label style="font-size: 11px;">Ставка ($):</label>
+            <input id="manual-start-bet-input" type="number" step="0.5" class="form-control" value="1.0" style="padding: 4px 8px; font-size: 12px;">
+          </div>
+          <div class="form-group" id="manual-mult-group" style="margin-bottom:0;">
+            <label style="font-size: 11px;">Коэффициент:</label>
+            <input id="manual-mult-input" type="number" step="0.1" class="form-control" value="1.3" style="padding: 4px 8px; font-size: 12px;">
+          </div>
+          <div class="form-group" id="manual-steps-group" style="margin-bottom:0;">
+            <label style="font-size: 11px;">Макс. шагов:</label>
+            <input id="manual-steps-input" type="number" class="form-control" value="13" style="padding: 4px 8px; font-size: 12px;">
+          </div>
+        </div>
         <div style="display: flex; gap: 8px; margin-top: 14px;">
           <button class="btn btn-green" onclick="startManualAnalyzer()">▶ Запустить анализатор</button>
           <button class="btn btn-red" onclick="stopManualAnalyzer()">⏹ Остановить</button>
@@ -1430,12 +1626,32 @@ INDEX_HTML = """<!DOCTYPE html>
             <td id="m-val-strat">—</td>
           </tr>
           <tr>
-            <td>Текущий шаг адаптива / ставка:</td>
+            <td>Режим мани-менеджмента:</td>
+            <td id="m-val-bet-mode">Догон на компенсацию</td>
+          </tr>
+          <tr>
+            <td>Текущий шаг / ставка:</td>
             <td id="m-val-step">Шаг 1 ($1.00)</td>
           </tr>
           <tr>
             <td>Сделок в серии / PnL серии:</td>
             <td id="m-val-pnl">$0.00</td>
+          </tr>
+          <tr>
+            <td>Винрейт (серии):</td>
+            <td><strong id="m-val-wr-series" style="color: #d29922;">0.0%</strong></td>
+          </tr>
+          <tr>
+            <td>Винрейт (сделки):</td>
+            <td><strong id="m-val-wr-trades" style="color: #d29922;">0.0%</strong></td>
+          </tr>
+          <tr>
+            <td>Серий (W / L):</td>
+            <td id="m-val-series-counts">0 (0W / 0L)</td>
+          </tr>
+          <tr>
+            <td>Сделок (W / L / S):</td>
+            <td id="m-val-trades-counts">0 (0W / 0L / 0S)</td>
           </tr>
           <tr>
             <td>Общий счет сделок:</td>
@@ -1471,6 +1687,12 @@ INDEX_HTML = """<!DOCTYPE html>
         </button>
         <button class="btn" style="font-size: 14px; padding: 8px 18px; font-weight: 600; background: #21262d; border-color: #30363d;" onclick="sendManualAction('0')">
           ⏭ Пропуск (0)
+        </button>
+        <button class="btn btn-blue" style="font-size: 14px; padding: 8px 18px; font-weight: 600;" onclick="sendManualAction('r')">
+          🔄 Повторить (r)
+        </button>
+        <button class="btn" style="font-size: 14px; padding: 8px 18px; font-weight: 600; background: #8957e522; border: 1px solid #bc8cff; color: #bc8cff;" onclick="sendManualAction('n')">
+          🔀 Другая пара (n)
         </button>
         <button class="btn" style="font-size: 14px; padding: 8px 18px; font-weight: 600; background: #30363d; border-color: #484f58; color: #ff7b72;" onclick="sendManualAction('q')">
           ⏹ Выход (q)
@@ -1773,6 +1995,42 @@ INDEX_HTML = """<!DOCTYPE html>
   }
 
   // Config Management
+  function onBetModeChange() {
+    const bm = document.getElementById('cfg-bet-mode').value;
+    const grpMult = document.getElementById('grp-cfg-mult');
+    const grpSteps = document.getElementById('grp-cfg-max-steps');
+    const lblBet = document.getElementById('lbl-cfg-start-bet');
+    if (bm === 'flat') {
+      if (grpMult) grpMult.style.display = 'none';
+      if (grpSteps) grpSteps.style.display = 'none';
+      if (lblBet) lblBet.innerText = 'Фиксированная ставка ($):';
+    } else {
+      if (grpMult) grpMult.style.display = 'block';
+      if (grpSteps) grpSteps.style.display = 'block';
+      if (lblBet) lblBet.innerText = 'Базовая ставка ($):';
+    }
+  }
+
+  function onManualBetModeChange() {
+    const bm = document.getElementById('manual-bet-mode-select').value;
+    const multGrp = document.getElementById('manual-mult-group');
+    const stepsGrp = document.getElementById('manual-steps-group');
+    if (bm === 'flat') {
+      if (multGrp) multGrp.style.display = 'none';
+      if (stepsGrp) stepsGrp.style.display = 'none';
+    } else if (bm === 'martingale') {
+      if (multGrp) multGrp.style.display = 'block';
+      if (stepsGrp) stepsGrp.style.display = 'block';
+      document.getElementById('manual-mult-input').value = 2.0;
+      document.getElementById('manual-steps-input').value = 5;
+    } else {
+      if (multGrp) multGrp.style.display = 'block';
+      if (stepsGrp) stepsGrp.style.display = 'block';
+      document.getElementById('manual-mult-input').value = 1.3;
+      document.getElementById('manual-steps-input').value = 13;
+    }
+  }
+
   async function loadConfig() {
     try {
       const res = await fetch('/api/config');
@@ -1781,12 +2039,18 @@ INDEX_HTML = """<!DOCTYPE html>
 
       // Populate quick fields
       document.getElementById('cfg-strategy').value = fullConfigObj.strategy_mode || 'FlipCore';
-      document.getElementById('cfg-start-bet').value = fullConfigObj.geometric_start_bet || 1.0;
-      document.getElementById('cfg-mult').value = fullConfigObj.adaptive_multiplier || 1.3;
-      document.getElementById('cfg-max-steps').value = fullConfigObj.adaptive_max_steps || 8;
+      let bm = String(fullConfigObj.bet_mode || fullConfigObj.money_management_mode || '').toLowerCase();
+      if (!bm) {
+        bm = fullConfigObj.adaptive_martingale ? 'compensation' : 'martingale';
+      }
+      document.getElementById('cfg-bet-mode').value = bm;
+      document.getElementById('cfg-start-bet').value = fullConfigObj.geometric_start_bet || fullConfigObj.fixed_bet || 1.0;
+      document.getElementById('cfg-mult').value = (bm === 'martingale') ? (fullConfigObj.martingale_multiplier || 2.0) : (fullConfigObj.adaptive_multiplier || 1.3);
+      document.getElementById('cfg-max-steps').value = (bm === 'martingale') ? (fullConfigObj.martingale_steps_count || 5) : (fullConfigObj.adaptive_max_steps || 13);
       document.getElementById('cfg-reset-after').value = (fullConfigObj.reset_bet_after_losses !== undefined) ? fullConfigObj.reset_bet_after_losses : 0;
       document.getElementById('cfg-pause-losses').value = fullConfigObj.pause_after_consecutive_losses || 3;
       document.getElementById('cfg-pause-min').value = fullConfigObj.pause_duration_minutes || 30;
+      onBetModeChange();
     } catch (e) {
       showToast('Ошибка загрузки конфигурации', true);
     }
@@ -1814,13 +2078,33 @@ INDEX_HTML = """<!DOCTYPE html>
   }
 
   async function saveQuickConfig() {
+    const bm = document.getElementById('cfg-bet-mode').value;
+    fullConfigObj.bet_mode = bm;
+    fullConfigObj.money_management_mode = bm;
     fullConfigObj.strategy_mode = document.getElementById('cfg-strategy').value;
-    fullConfigObj.geometric_start_bet = parseFloat(document.getElementById('cfg-start-bet').value);
-    fullConfigObj.adaptive_multiplier = parseFloat(document.getElementById('cfg-mult').value);
-    fullConfigObj.adaptive_max_steps = parseInt(document.getElementById('cfg-max-steps').value);
-    fullConfigObj.reset_bet_after_losses = parseInt(document.getElementById('cfg-reset-after').value);
-    fullConfigObj.pause_after_consecutive_losses = parseInt(document.getElementById('cfg-pause-losses').value);
-    fullConfigObj.pause_duration_minutes = parseFloat(document.getElementById('cfg-pause-min').value);
+    fullConfigObj.geometric_start_bet = parseFloat(document.getElementById('cfg-start-bet').value) || 1.0;
+    fullConfigObj.fixed_bet = fullConfigObj.geometric_start_bet;
+
+    if (bm === 'compensation') {
+      fullConfigObj.adaptive_martingale = true;
+      fullConfigObj.adaptive_multiplier = parseFloat(document.getElementById('cfg-mult').value) || 1.3;
+      fullConfigObj.adaptive_max_steps = parseInt(document.getElementById('cfg-max-steps').value) || 13;
+    } else if (bm === 'martingale') {
+      fullConfigObj.adaptive_martingale = false;
+      fullConfigObj.martingale_mode = 'geometric';
+      fullConfigObj.martingale_multiplier = parseFloat(document.getElementById('cfg-mult').value) || 2.0;
+      fullConfigObj.geometric_multiplier = fullConfigObj.martingale_multiplier;
+      fullConfigObj.martingale_steps_count = parseInt(document.getElementById('cfg-max-steps').value) || 5;
+      fullConfigObj.geometric_max_steps = fullConfigObj.martingale_steps_count;
+    } else if (bm === 'flat') {
+      fullConfigObj.adaptive_martingale = false;
+      fullConfigObj.martingale_steps_count = 1;
+      fullConfigObj.geometric_max_steps = 1;
+    }
+
+    fullConfigObj.reset_bet_after_losses = parseInt(document.getElementById('cfg-reset-after').value) || 0;
+    fullConfigObj.pause_after_consecutive_losses = parseInt(document.getElementById('cfg-pause-losses').value) || 3;
+    fullConfigObj.pause_duration_minutes = parseFloat(document.getElementById('cfg-pause-min').value) || 30;
 
     document.getElementById('raw-json-editor').value = JSON.stringify(fullConfigObj, null, 2);
     await saveRawConfig();
@@ -1853,12 +2137,61 @@ INDEX_HTML = """<!DOCTYPE html>
       if (d.hud) {
         const strat = d.hud.strategy || 'FlipCore';
         document.getElementById('m-val-strat').innerHTML = `<span style="background: rgba(56, 139, 253, 0.15); color: #58a6ff; font-weight: 600; padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(56, 139, 253, 0.3);">${strat}</span>`;
+        if (d.hud.bet_mode_label) {
+          const mEl = document.getElementById('m-val-bet-mode');
+          if (mEl) mEl.innerText = d.hud.bet_mode_label;
+        }
         document.getElementById('m-val-step').innerText = `Шаг ${d.hud.adaptive_step || 1} ($${(d.hud.adaptive_bet || 1.0).toFixed(2)})`;
         document.getElementById('m-val-pnl').innerText = `$${(d.hud.pnl || 0.0).toFixed(2)}`;
         document.getElementById('m-val-counts').innerText = `${d.hud.win_trades || 0}W / ${d.hud.loss_trades || 0}L`;
 
+        // 1. Винрейты и счетчики ручной сессии
+        const totalSeries = Number(d.hud.total_series || 0);
+        const totalWins = Number(d.hud.total_wins || 0);
+        const totalLosses = Number(d.hud.total_losses || 0);
+
+        const winTrades = Number(d.hud.win_trades || 0);
+        const lossTrades = Number(d.hud.loss_trades || 0);
+        const skips = Number(d.hud.skips || 0);
+        const totalTrades = Number(d.hud.total_trades || (winTrades + lossTrades));
+
+        let wrSeries = (d.hud.wr_series !== undefined && d.hud.wr_series !== null)
+          ? Number(d.hud.wr_series)
+          : (totalSeries > 0 ? (totalWins / totalSeries * 100.0) : 0);
+        let wrTrades = (d.hud.wr_trades !== undefined && d.hud.wr_trades !== null)
+          ? Number(d.hud.wr_trades)
+          : ((winTrades + lossTrades) > 0 ? (winTrades / (winTrades + lossTrades) * 100.0) : 0);
+
+        function getWrColor(wr, count) {
+          if (count === 0 || wr === 0 || Math.abs(wr - 50.0) < 0.05) return '#d29922';
+          if (wr > 50.0) return '#3fb950';
+          return '#f85149';
+        }
+
+        const elWrS = document.getElementById('m-val-wr-series');
+        if (elWrS) {
+          elWrS.innerText = `${wrSeries.toFixed(1)}%`;
+          elWrS.style.color = getWrColor(wrSeries, totalSeries);
+        }
+        const elWrT = document.getElementById('m-val-wr-trades');
+        if (elWrT) {
+          elWrT.innerText = `${wrTrades.toFixed(1)}%`;
+          elWrT.style.color = getWrColor(wrTrades, (winTrades + lossTrades));
+        }
+        const elSc = document.getElementById('m-val-series-counts');
+        if (elSc) {
+          elSc.innerText = `${totalSeries} (${totalWins}W / ${totalLosses}L)`;
+        }
+        const elTc = document.getElementById('m-val-trades-counts');
+        if (elTc) {
+          elTc.innerText = `${totalTrades} (${winTrades}W / ${lossTrades}L / ${skips}S)`;
+        }
+
+        // 2. Яркий баннер активного сигнала (fixed) и инлайн-баннер
         const indicator = document.getElementById('manual-deal-indicator');
         const banner = document.getElementById('manual-deal-banner');
+        const fixedBanner = document.getElementById('fixed-signal-banner');
+
         if (d.hud.waiting_outcome && d.hud.last_deal_pair) {
           indicator.innerText = '⏳ Ожидание результата';
           indicator.className = 'status-badge text-yellow';
@@ -1866,6 +2199,7 @@ INDEX_HTML = """<!DOCTYPE html>
           const dirHtml = isCall
             ? '<span style="color:#3fb950; font-weight:bold;">🟢 ВВЕРХ (CALL)</span>'
             : '<span style="color:#f85149; font-weight:bold;">🔴 ВНИЗ (PUT)</span>';
+
           banner.style.display = 'block';
           banner.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">` +
             `<span>📍 Пара: <strong style="color:#58a6ff;">${d.hud.last_deal_pair}</strong></span>` +
@@ -1873,10 +2207,37 @@ INDEX_HTML = """<!DOCTYPE html>
             `<span>⏱ Экспирация: <strong style="color:#e3b341;">${d.hud.last_deal_expiration || 60} сек</strong></span>` +
             `<span>💵 Ставка: <strong>$${(d.hud.adaptive_bet || 1.0).toFixed(2)}</strong></span>` +
             `</div>`;
+
+          if (fixedBanner) {
+            fixedBanner.className = 'fixed-signal-banner ' + (isCall ? 'call' : 'put');
+            fixedBanner.style.display = 'block';
+
+            document.getElementById('fsb-pair').innerText = d.hud.last_deal_pair;
+            document.getElementById('fsb-dir').innerHTML = isCall ? '🟢 ВВЕРХ (CALL)' : '🔴 ВНИЗ (PUT)';
+            document.getElementById('fsb-exp').innerText = `${d.hud.last_deal_expiration || 60} сек`;
+            document.getElementById('fsb-bet').innerText = `$${(d.hud.adaptive_bet || 1.0).toFixed(2)}`;
+
+            let rem = d.hud.countdown_sec;
+            if (rem === undefined || rem === null) {
+              if (d.hud.signal_ts) {
+                const elapsed = Math.floor(Date.now() / 1000 - d.hud.signal_ts);
+                rem = Math.max(0, (d.hud.last_deal_expiration || 60) - elapsed);
+              } else {
+                rem = d.hud.last_deal_expiration || 60;
+              }
+            }
+            const timerEl = document.getElementById('fsb-timer');
+            if (timerEl) {
+              timerEl.innerText = rem > 0 ? `⏳ ${rem} сек` : '⏳ Ожидание результата';
+            }
+          }
         } else {
           indicator.innerText = 'Готов к вводу';
           indicator.className = 'status-badge';
           banner.style.display = 'none';
+          if (fixedBanner) {
+            fixedBanner.style.display = 'none';
+          }
         }
       }
     } catch (e) {
@@ -1907,11 +2268,16 @@ INDEX_HTML = """<!DOCTYPE html>
   async function startManualAnalyzer() {
     const mode = document.getElementById('manual-mode-select').value;
     const pair = document.getElementById('manual-pair-input').value.trim();
+    const bet_mode = document.getElementById('manual-bet-mode-select').value;
+    const start_bet = parseFloat(document.getElementById('manual-start-bet-input').value) || 1.0;
+    const multiplier = parseFloat(document.getElementById('manual-mult-input').value) || 1.3;
+    const max_steps = parseInt(document.getElementById('manual-steps-input').value) || 13;
+
     try {
       const res = await fetch('/api/manual/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, pair })
+        body: JSON.stringify({ mode, pair, bet_mode, start_bet, multiplier, max_steps })
       });
       const d = await res.json();
       showToast(d.message, !d.success);
@@ -1948,9 +2314,10 @@ INDEX_HTML = """<!DOCTYPE html>
   // Periodic Auto-refresh loop
   setInterval(() => {
     fetchHUD();
+    fetchManualStatus();
     if (activeTab === 'hud' || activeTab === 'logs') fetchBotLogs();
-    if (activeTab === 'manual') { fetchManualStatus(); fetchManualLogs(); }
-  }, 2500);
+    if (activeTab === 'manual') fetchManualLogs();
+  }, 1500);
 
   // Initial load
   fetchHUD();

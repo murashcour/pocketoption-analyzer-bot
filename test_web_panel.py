@@ -23,6 +23,8 @@ class TestWebPanel(AioHTTPTestCase):
         self.assertIn("Ввод результата сделки", text)
         self.assertIn("WIN (+)", text)
         self.assertIn("LOSS (-)", text)
+        self.assertIn("Повторить (r)", text)
+        self.assertIn("Другая пара (n)", text)
 
     async def test_hud_route(self):
         resp = await self.client.get("/hud")
@@ -71,8 +73,27 @@ class TestWebPanel(AioHTTPTestCase):
         data = await resp.json()
         self.assertIn("is_running", data)
         self.assertIn("hud", data)
-        self.assertIn("strategy", data["hud"])
-        self.assertTrue(bool(data["hud"]["strategy"]))
+        hud = data["hud"]
+        self.assertIn("strategy", hud)
+        self.assertTrue(bool(hud["strategy"]))
+
+        # Проверка наличия обязательных полей сделки и ожидания результата
+        self.assertIn("waiting_outcome", hud)
+        self.assertIn("last_deal_pair", hud)
+        self.assertIn("last_deal_signal", hud)
+        self.assertIn("last_deal_signal_text", hud)
+        self.assertIn("last_deal_expiration", hud)
+
+        # Проверка наличия метрик винрейта и счетчиков сессии
+        self.assertIn("wr_series", hud)
+        self.assertIn("wr_trades", hud)
+        self.assertIn("total_series", hud)
+        self.assertIn("total_wins", hud)
+        self.assertIn("total_losses", hud)
+        self.assertIn("total_trades", hud)
+        self.assertIn("win_trades", hud)
+        self.assertIn("loss_trades", hud)
+        self.assertIn("skips", hud)
 
     async def test_manual_action(self):
         # Тест отправки '+' (WIN)
@@ -105,6 +126,34 @@ class TestWebPanel(AioHTTPTestCase):
         d = await resp.json()
         self.assertTrue(d["success"])
         self.assertEqual(d["action"], "q")
+
+        # Тест отправки 'r' (Повторить) и синонимов
+        resp = await self.client.post("/api/manual/action", json={"action": "r"})
+        self.assertEqual(resp.status, 200)
+        d = await resp.json()
+        self.assertTrue(d["success"])
+        self.assertEqual(d["action"], "r")
+        self.assertEqual(web_panel.MANUAL_ACTION_FILE.read_text().strip(), "r")
+
+        resp_rep = await self.client.post("/api/manual/action", json={"action": "повторить"})
+        self.assertEqual(resp_rep.status, 200)
+        d_rep = await resp_rep.json()
+        self.assertEqual(d_rep["action"], "r")
+        self.assertEqual(web_panel.MANUAL_ACTION_FILE.read_text().strip(), "r")
+
+        # Тест отправки 'n' (Другая пара) и синонимов
+        resp = await self.client.post("/api/manual/action", json={"action": "n"})
+        self.assertEqual(resp.status, 200)
+        d = await resp.json()
+        self.assertTrue(d["success"])
+        self.assertEqual(d["action"], "n")
+        self.assertEqual(web_panel.MANUAL_ACTION_FILE.read_text().strip(), "n")
+
+        resp_nxt = await self.client.post("/api/manual/action", json={"action": "другая пара"})
+        self.assertEqual(resp_nxt.status, 200)
+        d_nxt = await resp_nxt.json()
+        self.assertEqual(d_nxt["action"], "n")
+        self.assertEqual(web_panel.MANUAL_ACTION_FILE.read_text().strip(), "n")
 
         # Тест невалидной команды
         resp = await self.client.post("/api/manual/action", json={"action": "invalid"})
