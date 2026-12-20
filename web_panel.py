@@ -164,16 +164,27 @@ def is_manual_running() -> bool:
     return get_process_pid("analyzer_manual.py") is not None
 
 
-def read_file_tail(path: Path, max_lines: int = 100) -> List[str]:
-    """RU: Чтение последних N строк файла."""
+def tail_lines(path: Path, max_bytes: int = 300_000, max_lines: int = 1500) -> List[str]:
+    """RU: Читает последние max_lines строк из файла через бинарный seek (только хвост max_bytes)."""
     if not path.exists():
         return []
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-        return lines[-max_lines:]
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes), os.SEEK_SET)
+            if size > max_bytes:
+                f.readline()
+            data = f.read().decode("utf-8", errors="ignore")
+        return data.splitlines()[-max_lines:]
     except Exception:
         return []
+
+
+def read_file_tail(path: Path, max_lines: int = 100) -> List[str]:
+    """RU: Чтение последних N строк файла через seek (быстро для больших логов)."""
+    return tail_lines(path, max_bytes=300_000, max_lines=max_lines)
+
 
 
 def save_json_safe(path: Path, data: dict) -> bool:
@@ -268,9 +279,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
         return res
 
     try:
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = _tail_lines(f, 300_000)
-        tail = lines[-max_lines:]
+        tail = tail_lines(log_path, max_bytes=300_000, max_lines=max_lines)
     except Exception:
         return res
 
