@@ -135,16 +135,25 @@ def strip_ansi(raw_text: str) -> str:
 # EN: Process inspection and management utilities.
 # =====================================================================
 def get_process_pid(process_pattern: str) -> Optional[int]:
-    """RU: Возвращает PID процесса по шаблону или None."""
+    """RU: PID по /proc (без subprocess — быстро, не блокирует event loop)."""
     try:
-        res = subprocess.run(["pgrep", "-f", process_pattern],
-                             capture_output=True, text=True, timeout=3)
-        pids = [int(p) for p in res.stdout.strip().split() if p.isdigit()]
         my_pid = os.getpid()
-        filtered = [p for p in pids if p != my_pid]
-        return filtered[0] if filtered else None
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == my_pid:
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmd = f.read().decode("utf-8", errors="ignore").replace("\x00", " ")
+                if process_pattern in cmd:
+                    return pid
+            except Exception:
+                continue
     except Exception:
-        return None
+        pass
+    return None
 
 
 def is_bot_running() -> bool:
@@ -227,6 +236,23 @@ BALANCE_REGEX = re.compile(
 )
 
 
+
+
+def _tail_lines(f, max_bytes: int = 300_000):
+    """RU: Читает последние max_bytes файла и возвращает список строк (быстро для больших логов)."""
+    try:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - max_bytes), os.SEEK_SET)
+        if size > max_bytes:
+            f.readline()
+        data = f.read()
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", errors="ignore")
+        return data.splitlines()
+    except Exception:
+        return []
+
 def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]:
     """RU: Извлечение последней сделки, серии, сигналов и баланса из analyzer_bot.log."""
     res = {
@@ -243,7 +269,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
 
     try:
         with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
+            lines = _tail_lines(f, 300_000)
         tail = lines[-max_lines:]
     except Exception:
         return res
