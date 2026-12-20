@@ -167,6 +167,21 @@ def read_file_tail(path: Path, max_lines: int = 100) -> List[str]:
         return []
 
 
+def save_json_safe(path: Path, data: dict) -> bool:
+    try:
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        tmp.replace(path)
+        return True
+    except Exception:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            return True
+        except Exception:
+            return False
+
 def load_json_safe(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -917,18 +932,30 @@ async def handle_manual_start(request: web.Request) -> web.Response:
             elif bet_mode in ("martingale", "flat"):
                 cfg["adaptive_martingale"] = False
         if start_bet is not None:
-            cfg["geometric_start_bet"] = float(start_bet)
-            cfg["fixed_bet"] = float(start_bet)
+            try:
+                s_val = float(str(start_bet).replace(",", "."))
+                cfg["geometric_start_bet"] = s_val
+                cfg["fixed_bet"] = s_val
+            except (ValueError, TypeError):
+                pass
         if multiplier is not None:
-            if bet_mode == "martingale":
-                cfg["martingale_multiplier"] = float(multiplier)
-            else:
-                cfg["adaptive_multiplier"] = float(multiplier)
+            try:
+                m_val = float(str(multiplier).replace(",", "."))
+                if bet_mode == "martingale":
+                    cfg["martingale_multiplier"] = m_val
+                else:
+                    cfg["adaptive_multiplier"] = m_val
+            except (ValueError, TypeError):
+                pass
         if max_steps is not None:
-            if bet_mode == "martingale":
-                cfg["martingale_steps_count"] = int(max_steps)
-            else:
-                cfg["adaptive_max_steps"] = int(max_steps)
+            try:
+                step_val = int(str(max_steps).strip())
+                if bet_mode == "martingale":
+                    cfg["martingale_steps_count"] = step_val
+                else:
+                    cfg["adaptive_max_steps"] = step_val
+            except (ValueError, TypeError):
+                pass
         save_json_safe(CONFIG_FILE, cfg)
 
     py_exec = sys.executable
