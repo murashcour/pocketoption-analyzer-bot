@@ -182,6 +182,29 @@ def save_json_safe(path: Path, data: dict) -> bool:
         except Exception:
             return False
 
+
+
+def send_to_bot(stdin_text: str) -> bool:
+    try:
+        subprocess.run(["screen", "-S", "bot", "-p", "0", "-X", "stuff", stdin_text], capture_output=True, timeout=5)
+        return True
+    except Exception as e:
+        print(f"send_to_bot error: {e}")
+        return False
+
+
+def read_screen_log(max_lines: int = 80) -> str:
+    if BOT_SCREEN_LOG.exists():
+        try:
+            with open(BOT_SCREEN_LOG, "r", encoding="utf-8", errors="ignore") as f:
+                lines = f.readlines()
+            if lines:
+                return "".join(lines[-max_lines:])
+        except Exception:
+            pass
+    return ""
+
+
 def load_json_safe(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -1420,6 +1443,7 @@ INDEX_HTML = """<!DOCTYPE html>
   <button class="tab-btn" onclick="switchTab('logs')">📜 Логи бота (Live)</button>
   <button class="tab-btn" onclick="switchTab('settings')">⚙️ Настройки (config.json)</button>
   <button class="tab-btn" onclick="switchTab('manual')">🎯 Ручной режим (Manual)</button>
+  <button class="tab-btn" onclick="switchTab('botmenu')">🎮 Меню бота</button>
 </nav>
 
 <!-- Компактный плавающий баннер активного сигнала Pocket Option -->
@@ -1820,6 +1844,40 @@ INDEX_HTML = """<!DOCTYPE html>
       <div id="manual-logs-viewer" class="log-container" style="height: 400px;">Логи ручного анализатора отсутствуют.</div>
     </div>
   </div>
+<div id="tab-botmenu" class="tab-content">
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title">🎮 Интерактивное меню бота (stdin → analyzer_bot.py)</div>
+      <p style="color: var(--text-dim); font-size: 13px; margin-bottom: 12px;">
+        Кнопки эмулируют ввод в терминал бота. Если меню видно внизу — жмите Enter для старта.
+      </p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+        <button class="btn" onclick="botSend('1\n')">[1] Стратегии</button>
+        <button class="btn" onclick="botSend('2\n')">[2] Мартингейл</button>
+        <button class="btn" onclick="botSend('3\n')">[3] Риск-менеджмент</button>
+        <button class="btn" onclick="botSend('4\n')">[4] Время</button>
+        <button class="btn" onclick="botSend('5\n')">[5] Пары</button>
+        <button class="btn" onclick="botSend('6\n')">[6] Новости</button>
+        <button class="btn" onclick="botSend('7\n')">[7] FlipCore</button>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+        <button class="btn btn-green" onclick="botSend('\n')">[Enter] ЗАПУСК ТОРГОВЛИ</button>
+        <button class="btn btn-blue" onclick="botSend('r\n')">[r] Сброс</button>
+        <button class="btn btn-red" onclick="botSend('q\n')">[q] Выход</button>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <input id="bot-custom-input" type="text" class="form-control" placeholder="Произвольная команда (например '1')" style="flex:1;">
+        <button class="btn btn-blue" onclick="botSendCustom()">📤 Отправить</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Вывод бота (screen log)</span>
+        <button class="btn" onclick="fetchBotScreen()">🔄 Обновить</button>
+      </div>
+      <div id="bot-screen-viewer" class="log-container" style="height:500px;">Загрузка...</div>
+    </div>
+  </div>
 </main>
 
 <div id="toast"></div>
@@ -1847,6 +1905,7 @@ INDEX_HTML = """<!DOCTYPE html>
     if (tab === 'logs') fetchBotLogs();
     if (tab === 'settings') loadConfig();
     if (tab === 'manual') { fetchManualStatus(); fetchManualLogs(); }
+    if (tab === 'botmenu') fetchBotScreen();
   }
 
   function toggleAutoScroll() {
@@ -2456,12 +2515,44 @@ INDEX_HTML = """<!DOCTYPE html>
     }
   }
 
+  
+  async function botSend(text) {
+    try {
+      const res = await fetch('/api/bot/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text }) });
+      const d = await res.json();
+      if (d.success) {
+        showToast('Отправлено: ' + text.replace('\n', '⏎'));
+        setTimeout(fetchBotScreen, 500);
+      } else {
+        showToast('Ошибка: ' + (d.error || 'unknown'), true);
+      }
+    } catch(e) { showToast('Ошибка: ' + e, true); }
+  }
+
+  async function botSendCustom() {
+    const inp = document.getElementById('bot-custom-input');
+    if (!inp.value) return;
+    await botSend(inp.value + '\n');
+    inp.value = '';
+  }
+
+  async function fetchBotScreen() {
+    try {
+      const res = await fetch('/api/bot/screen');
+      const d = await res.json();
+      const el = document.getElementById('bot-screen-viewer');
+      if (el) { el.innerHTML = d.html || 'Нет вывода.'; el.scrollTop = el.scrollHeight; }
+    } catch(e) { console.warn('fetchBotScreen:', e); }
+  }
+
+
   // Periodic Auto-refresh loop
   setInterval(() => {
     fetchHUD();
     fetchManualStatus();
     if (activeTab === 'hud' || activeTab === 'logs') fetchBotLogs();
     if (activeTab === 'manual') fetchManualLogs();
+    if (activeTab === 'botmenu') fetchBotScreen();
   }, 1500);
 
   // Initial load
@@ -2472,6 +2563,25 @@ INDEX_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+
+
+async def handle_api_bot_screen(request: web.Request) -> web.Response:
+    text = read_screen_log(80)
+    return web.json_response({"text": text, "html": ansi_to_html(text)})
+
+
+async def handle_api_bot_send(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    text_in = str(data.get("text", ""))
+    if not text_in:
+        return web.json_response({"error": "empty text"}, status=400)
+    ok = send_to_bot(text_in)
+    return web.json_response({"success": ok, "sent": text_in})
 
 
 async def handle_index(request: web.Request) -> web.Response:
@@ -2495,6 +2605,8 @@ def make_app() -> web.Application:
     app.router.add_post("/api/config", handle_api_config_post)
     # Bot lifecycle control
     app.router.add_post("/api/bot/{action}", handle_bot_control)
+    app.router.add_get("/api/bot/screen", handle_api_bot_screen)
+    app.router.add_post("/api/bot/send", handle_api_bot_send)
     # Manual analyzer control
     app.router.add_get("/api/manual/status", handle_manual_status)
     app.router.add_post("/api/manual/start", handle_manual_start)

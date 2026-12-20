@@ -1116,6 +1116,16 @@ async def mode_manual_pair(client, state: ManualTraderState, initial_pair: Optio
             wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig, state=state)
 
             # 2. Блокирующая пауза до явного указания результата пользователем
+            state.last_deal_info = {
+                "pair": pair,
+                "signal": sig,
+                "signal_text": "ВНИЗ (PUT)" if sig == "PUT" else "ВВЕРХ (CALL)",
+                "expiration_sec": state.deal_duration_sec,
+                "waiting_outcome": True,
+                "signal_ts": time.time(),
+                "bet": state.get_bet(),
+            }
+            state.write_hud()
             outcome = prompt_trade_outcome(pair, state, payout, signal=sig, expiration_sec=state.deal_duration_sec)
             if outcome == "q":
                 break
@@ -1231,6 +1241,16 @@ async def mode_auto_scanner(client, state: ManualTraderState):
             wait_expiration_countdown(state.deal_duration_sec, pair=pair, signal=sig, state=state)
 
             # 2. Пауза до явного указания результата сделки
+            state.last_deal_info = {
+                "pair": pair,
+                "signal": sig,
+                "signal_text": "ВНИЗ (PUT)" if sig == "PUT" else "ВВЕРХ (CALL)",
+                "expiration_sec": state.deal_duration_sec,
+                "waiting_outcome": True,
+                "signal_ts": time.time(),
+                "bet": state.get_bet(),
+            }
+            state.write_hud()
             outcome = prompt_trade_outcome(pair, state, payout, signal=sig, expiration_sec=state.deal_duration_sec)
             if outcome == "q":
                 break
@@ -1243,7 +1263,7 @@ async def mode_auto_scanner(client, state: ManualTraderState):
                 print(f"   [Enter / n] Продолжить автоперебор (следующая пара)")
                 print(f"   [r] Повторить анализ на {pair}")
                 print(f"   [q] Выход в главное меню")
-                ans = prompt_next_choice(f"{BOLD}👉 Выбор ([Enter/n] Следующая пара / [r] Повторить / [q] Выход): {RESET}", default="n", timeout_sec=3.0)
+                ans = prompt_next_choice(f"{BOLD}👉 Выбор ([Enter/n] Следующая пара / [r] Повторить / [q] Выход): {RESET}", default="n", timeout_sec=60)
                 if ans == "r":
                     idx -= 1  # остаемся на этой же паре
                     print(f"🔄 Повтор анализа на текущей паре: {pair}\n")
