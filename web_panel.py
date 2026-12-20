@@ -2035,7 +2035,22 @@ INDEX_HTML = """<!DOCTYPE html>
   }
 
   // Poll Bot Logs
-  async function fetchBotLogs() {
+  
+  async function fetchBotScreen() {
+    try {
+      const res = await fetch('/api/bot/screen');
+      const d = await res.json();
+      const el = document.getElementById('bot-screen-viewer');
+      if (el) {
+        el.innerHTML = d.html || 'Нет вывода.';
+        el.scrollTop = el.scrollHeight;
+      }
+    } catch (e) {
+      console.warn('fetchBotScreen error:', e);
+    }
+  }
+
+async function fetchBotLogs() {
     try {
       const res = await fetch('/api/logs?lines=100');
       const d = await res.json();
