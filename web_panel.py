@@ -1817,6 +1817,7 @@ INDEX_HTML = """<!DOCTYPE html>
     if (tab === 'logs') fetchBotLogs();
     if (tab === 'settings') loadConfig();
     if (tab === 'manual') { fetchManualStatus(); fetchManualLogs(); }
+    if (tab === 'botmenu') fetchBotScreen();
   }
 
   function toggleAutoScroll() {
