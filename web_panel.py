@@ -21,6 +21,7 @@ import html
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -164,45 +165,6 @@ def read_file_tail(path: Path, max_lines: int = 100) -> List[str]:
         return lines[-max_lines:]
     except Exception:
         return []
-
-
-
-
-def send_to_bot(stdin_text: str) -> bool:
-    """RU: Отправить строку в stdin сессии bot через screen stuff (эмуляция Enter/ввода)."""
-    try:
-        subprocess.run(
-            ["screen", "-S", "bot", "-p", "0", "-X", "stuff", stdin_text],
-            capture_output=True, timeout=5
-        )
-        return True
-    except Exception as e:
-        logger.error(f"send_to_bot error: {e}")
-        return False
-
-
-def read_screen_log(max_lines: int = 80) -> str:
-    """RU: Последние строки из screen logfile сессии bot (fallback: hardcopy)."""
-    if BOT_SCREEN_LOG.exists():
-        try:
-            with open(BOT_SCREEN_LOG, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
-            if lines:
-                return "".join(lines[-max_lines:])
-        except Exception:
-            pass
-    # Fallback: снять снимок экрана через hardcopy
-    try:
-        subprocess.run(
-            ["screen", "-S", "bot", "-X", "hardcopy", str(BOT_SCREEN_LOG)],
-            capture_output=True, timeout=3
-        )
-        if BOT_SCREEN_LOG.exists():
-            with open(BOT_SCREEN_LOG, "r", encoding="utf-8", errors="ignore") as f:
-                return "".join(f.readlines()[-max_lines:])
-    except Exception:
-        pass
-    return ""
 
 
 def load_json_safe(path: Path) -> dict:
@@ -738,8 +700,6 @@ async def handle_bot_control(request: web.Request) -> web.Response:
         screen_avail = subprocess.run(["which", "screen"], capture_output=True).returncode == 0
         if screen_avail:
             cmd = f"screen -dmS bot bash -c 'cd {BASE_DIR} && {py_exec} analyzer_bot.py; exec bash'"
-            subprocess.run(['screen', '-X', '-S', 'bot', 'quit'], capture_output=True)
-            subprocess.run(['screen', '-wipe'], capture_output=True)
             subprocess.run(cmd, shell=True)
         else:
             with open(BOT_LOG_FILE, "a", encoding="utf-8") as out:
@@ -774,8 +734,6 @@ async def handle_bot_control(request: web.Request) -> web.Response:
         screen_avail = subprocess.run(["which", "screen"], capture_output=True).returncode == 0
         if screen_avail:
             cmd = f"screen -dmS bot bash -c 'cd {BASE_DIR} && {py_exec} analyzer_bot.py; exec bash'"
-            subprocess.run(['screen', '-X', '-S', 'bot', 'quit'], capture_output=True)
-            subprocess.run(['screen', '-wipe'], capture_output=True)
             subprocess.run(cmd, shell=True)
         else:
             with open(BOT_LOG_FILE, "a", encoding="utf-8") as out:
@@ -853,6 +811,16 @@ async def handle_manual_status(request: web.Request) -> web.Response:
     if "wr_trades" not in manual_hud or manual_hud.get("wr_trades") is None:
         manual_hud["wr_trades"] = round((wt / tt * 100.0), 1) if tt > 0 else 0.0
 
+    if "adaptive_series_pnl" in manual_hud and "series_pnl" not in manual_hud:
+        manual_hud["series_pnl"] = manual_hud["adaptive_series_pnl"]
+    elif "series_pnl" in manual_hud and "adaptive_series_pnl" not in manual_hud:
+        manual_hud["adaptive_series_pnl"] = manual_hud["series_pnl"]
+
+    if "adaptive_series_trades" in manual_hud and "series_trades" not in manual_hud:
+        manual_hud["series_trades"] = manual_hud["adaptive_series_trades"]
+    elif "series_trades" in manual_hud and "adaptive_series_trades" not in manual_hud:
+        manual_hud["adaptive_series_trades"] = manual_hud["series_trades"]
+
     if "waiting_outcome" not in manual_hud:
         manual_hud["waiting_outcome"] = False
     if "last_deal_pair" not in manual_hud:
@@ -922,7 +890,7 @@ async def handle_manual_action(request: web.Request) -> web.Response:
 
 
 async def handle_manual_start(request: web.Request) -> web.Response:
-    """RU: Запуск analyzer_manual.py в screen с TTY (для ручного режима)."""
+    """RU: Запуск analyzer_manual.py с аргументами (--auto, --top, pair)."""
     if is_manual_running():
         return web.json_response({"success": False, "message": "Ручной анализатор уже запущен"})
 
@@ -938,6 +906,7 @@ async def handle_manual_start(request: web.Request) -> web.Response:
     multiplier = body.get("multiplier")
     max_steps = body.get("max_steps")
 
+    # Сохраняем выбранный режим мани-менеджмента в config.json перед запуском
     if bet_mode or start_bet is not None or multiplier is not None or max_steps is not None:
         cfg = load_json_safe(CONFIG_FILE)
         if bet_mode:
@@ -962,6 +931,16 @@ async def handle_manual_start(request: web.Request) -> web.Response:
                 cfg["adaptive_max_steps"] = int(max_steps)
         save_json_safe(CONFIG_FILE, cfg)
 
+    py_exec = sys.executable
+
+    # RU: Проверяем наличие venv (если есть activate - используем, если нет - прямой вызов)
+    venv_act = None
+    for cand in [BASE_DIR / "venv" / "bin" / "activate", BASE_DIR / ".venv" / "bin" / "activate"]:
+        if cand.exists():
+            venv_act = cand
+            break
+    act_cmd = f"source {venv_act} && " if venv_act else ""
+
     if mode == "auto":
         arg_str = "--auto"
     elif mode == "top":
@@ -971,9 +950,10 @@ async def handle_manual_start(request: web.Request) -> web.Response:
     else:
         arg_str = "--auto"
 
+    # Сбрасываем старую screen-сессию manual
     subprocess.run(["screen", "-X", "-S", "manual", "quit"], capture_output=True)
     subprocess.run(["screen", "-wipe"], capture_output=True)
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.3)
 
     if MANUAL_SCREEN_LOG.exists():
         try:
@@ -981,23 +961,49 @@ async def handle_manual_start(request: web.Request) -> web.Response:
         except Exception:
             pass
 
-    screen_cmd = (
-        f"screen -dmS manual -L -Logfile {MANUAL_SCREEN_LOG} "
-        f"bash -c 'cd {BASE_DIR} && source venv/bin/activate && "
-        f"python3 analyzer_manual.py {arg_str}; exec bash'"
-    )
-    subprocess.run(screen_cmd, shell=True)
+    screen_avail = shutil.which("screen") is not None
+    if screen_avail:
+        screen_cmd = (
+            f"screen -dmS manual -L -Logfile {MANUAL_SCREEN_LOG} "
+            f"bash -c 'cd {BASE_DIR} && {act_cmd}{py_exec} analyzer_manual.py {arg_str}; exec bash'"
+        )
+        subprocess.run(screen_cmd, shell=True)
+    else:
+        args = [py_exec, "analyzer_manual.py"] + arg_str.split()
+        with open(MANUAL_LOG_FILE, "a", encoding="utf-8") as out:
+            subprocess.Popen(args, cwd=str(BASE_DIR), stdout=out, stderr=out, start_new_session=True)
 
     await asyncio.sleep(2.0)
-    return web.json_response({
-        "success": True,
-        "message": f"Ручной анализатор запущен в screen: analyzer_manual.py {arg_str}",
-        "pid": get_process_pid("analyzer_manual.py")
-    })
+    pid = get_process_pid("analyzer_manual.py")
+    if pid is not None:
+        return web.json_response({
+            "success": True,
+            "message": f"Ручной анализатор запущен (PID: {pid})",
+            "pid": pid
+        })
+    else:
+        err_hint = ""
+        if MANUAL_SCREEN_LOG.exists():
+            try:
+                raw_s = MANUAL_SCREEN_LOG.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw_s:
+                    err_hint = raw_s.splitlines()[-1]
+            except Exception:
+                pass
+        if not err_hint and MANUAL_LOG_FILE.exists():
+            try:
+                tail = read_file_tail(MANUAL_LOG_FILE, 3)
+                if tail:
+                    err_hint = tail[-1].strip()
+            except Exception:
+                pass
+
+        msg = f"Не удалось запустить analyzer_manual.py: {err_hint}" if err_hint else "Не удалось запустить analyzer_manual.py. Проверьте PO_SSID / ~/.po_ssid"
+        return web.json_response({"success": False, "message": msg, "pid": None})
 
 
 async def handle_manual_stop(request: web.Request) -> web.Response:
-    """RU: Остановка ручного анализатора + kill screen-сессии manual."""
+    """RU: Остановка ручного анализатора + screen kill."""
     pid = get_process_pid("analyzer_manual.py")
     if pid:
         try:
@@ -1032,42 +1038,25 @@ async def handle_manual_key(request: web.Request) -> web.Response:
 
 
 async def handle_manual_logs(request: web.Request) -> web.Response:
-    """RU: Логи ручного анализатора (screen log или analyzer_manual.log)."""
+    """RU: Возвращает последние строки логов ручного анализатора (screen или файл)."""
     try:
         limit = int(request.query.get("lines", 100))
     except ValueError:
         limit = 100
 
-    _src = MANUAL_SCREEN_LOG if MANUAL_SCREEN_LOG.exists() else MANUAL_LOG_FILE
+    _src = MANUAL_SCREEN_LOG if (MANUAL_SCREEN_LOG.exists() and MANUAL_SCREEN_LOG.stat().st_size > 0) else MANUAL_LOG_FILE
     raw_lines = read_file_tail(_src, limit)
     html_lines = [ansi_to_html(line.rstrip("\r\n")) for line in raw_lines]
     return web.json_response({
         "file": str(_src.name),
         "count": len(raw_lines),
-        "html": "<br>\n".join(html_lines),
-        "raw": "".join(raw_lines)
+        "html": "<br>\n".join(html_lines)
     })
 
 
-async def handle_api_bot_screen(request: web.Request) -> web.Response:
-    """RU: Последние строки вывода бота (screen log/hardcopy)."""
-    text = read_screen_log(80)
-    return web.json_response({"text": text, "html": ansi_to_html(text)})
-
-
-async def handle_api_bot_send(request: web.Request) -> web.Response:
-    """RU: Отправить произвольный текст в stdin бота (эмуляция ввода)."""
-    try:
-        data = await request.json()
-    except Exception:
-        return web.json_response({"error": "invalid json"}, status=400)
-    text_in = str(data.get("text", ""))
-    if not text_in:
-        return web.json_response({"error": "empty text"}, status=400)
-    ok = send_to_bot(text_in)
-    return web.json_response({"success": ok, "sent": text_in})
-
-
+# =====================================================================
+# EMBEDDED SINGLE-PAGE WEB INTERFACE (HTML + CSS + JAVASCRIPT)
+# =====================================================================
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -1314,20 +1303,20 @@ INDEX_HTML = """<!DOCTYPE html>
       font-size: 14px;
     }
 
-    /* Bright Active Signal Floating Banner */
+    /* Compact Active Signal Floating Banner */
     .fixed-signal-banner {
       position: fixed;
-      top: 90px;
-      right: 24px;
-      max-width: 440px;
-      width: calc(100% - 48px);
-      z-index: 10000;
-      border-radius: 10px;
-      padding: 14px 18px;
+      right: 16px;
+      bottom: 16px;
+      max-width: 360px;
+      width: calc(100% - 32px);
+      z-index: 50;
+      border-radius: 8px;
+      padding: 10px 14px;
       color: #ffffff;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
       display: none;
-      transition: all 0.3s ease;
+      transition: all 0.25s ease;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     }
     .fixed-signal-banner.call {
@@ -1342,25 +1331,24 @@ INDEX_HTML = """<!DOCTYPE html>
     }
     @keyframes signalPulseCall {
       0%, 100% {
-        box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.75), 0 8px 24px rgba(0, 0, 0, 0.6);
+        box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.75), 0 6px 20px rgba(0, 0, 0, 0.6);
       }
       50% {
-        box-shadow: 0 0 0 14px rgba(63, 185, 80, 0), 0 8px 28px rgba(0, 0, 0, 0.8);
+        box-shadow: 0 0 0 10px rgba(63, 185, 80, 0), 0 6px 24px rgba(0, 0, 0, 0.8);
       }
     }
     @keyframes signalPulsePut {
       0%, 100% {
-        box-shadow: 0 0 0 0 rgba(248, 81, 73, 0.75), 0 8px 24px rgba(0, 0, 0, 0.6);
+        box-shadow: 0 0 0 0 rgba(248, 81, 73, 0.75), 0 6px 20px rgba(0, 0, 0, 0.6);
       }
       50% {
-        box-shadow: 0 0 0 14px rgba(248, 81, 73, 0), 0 8px 28px rgba(0, 0, 0, 0.8);
+        box-shadow: 0 0 0 10px rgba(248, 81, 73, 0), 0 6px 24px rgba(0, 0, 0, 0.8);
       }
     }
     @media (max-width: 640px) {
       .fixed-signal-banner {
-        top: auto;
-        bottom: 20px;
         right: 12px;
+        bottom: 12px;
         left: 12px;
         width: auto;
         max-width: none;
@@ -1405,24 +1393,23 @@ INDEX_HTML = """<!DOCTYPE html>
   <button class="tab-btn" onclick="switchTab('logs')">📜 Логи бота (Live)</button>
   <button class="tab-btn" onclick="switchTab('settings')">⚙️ Настройки (config.json)</button>
   <button class="tab-btn" onclick="switchTab('manual')">🎯 Ручной режим (Manual)</button>
-  <button class="tab-btn" onclick="switchTab('botmenu')">🎮 Меню бота</button>
 </nav>
 
-<!-- Яркий плавающий баннер активного сигнала Pocket Option -->
+<!-- Компактный плавающий баннер активного сигнала Pocket Option -->
 <div id="fixed-signal-banner" class="fixed-signal-banner">
-  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px;">
-    <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; font-weight: 800; opacity: 0.95;">
-      🎯 АКТИВНЫЙ СИГНАЛ POCKET OPTION
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 4px;">
+    <span style="font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px; font-weight: 800; opacity: 0.95;">
+      🎯 СИГНАЛ POCKET OPTION
     </span>
-    <span id="fsb-timer" style="font-size: 12px; font-weight: 800; background: rgba(0,0,0,0.3); padding: 2px 8px; border-radius: 4px;">
+    <span id="fsb-timer" style="font-size: 11px; font-weight: 800; background: rgba(0,0,0,0.35); padding: 1px 6px; border-radius: 4px;">
       ⏳ 60 сек
     </span>
   </div>
-  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin: 6px 0;">
-    <div id="fsb-pair" style="font-size: 24px; font-weight: 900; letter-spacing: 0.5px;">EURUSD_otc</div>
-    <div id="fsb-dir" style="font-size: 20px; font-weight: 900;">🟢 ВВЕРХ (CALL)</div>
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin: 4px 0;">
+    <div id="fsb-pair" style="font-size: 18px; font-weight: 900; letter-spacing: 0.3px;">EURUSD_otc</div>
+    <div id="fsb-dir" style="font-size: 16px; font-weight: 900;">🟢 ВВЕРХ (CALL)</div>
   </div>
-  <div style="display:flex; justify-content:space-between; align-items:center; margin-top: 10px; font-size: 14px; border-top: 1px solid rgba(255,255,255,0.25); padding-top: 8px;">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-top: 6px; font-size: 12px; border-top: 1px solid rgba(255,255,255,0.25); padding-top: 4px;">
     <span>⏱ Экспирация: <strong id="fsb-exp">60 сек</strong></span>
     <span>💵 Ставка: <strong id="fsb-bet">$1.00</strong></span>
   </div>
@@ -1720,20 +1707,12 @@ INDEX_HTML = """<!DOCTYPE html>
         <div class="card-title">Метрики ручной сессии (hud_manual.json)</div>
         <table>
           <tr>
-            <td>Стратегия ручного анализа:</td>
-            <td id="m-val-strat">—</td>
-          </tr>
-          <tr>
-            <td>Режим мани-менеджмента:</td>
-            <td id="m-val-bet-mode">Догон на компенсацию</td>
-          </tr>
-          <tr>
             <td>Текущий шаг / ставка:</td>
             <td id="m-val-step">Шаг 1 ($1.00)</td>
           </tr>
           <tr>
             <td>Сделок в серии / PnL серии:</td>
-            <td id="m-val-pnl">$0.00</td>
+            <td id="m-val-pnl">—</td>
           </tr>
           <tr>
             <td>Винрейт (серии):</td>
@@ -1754,6 +1733,14 @@ INDEX_HTML = """<!DOCTYPE html>
           <tr>
             <td>Общий счет сделок:</td>
             <td id="m-val-counts">0W / 0L</td>
+          </tr>
+          <tr>
+            <td>Стратегия ручного анализа:</td>
+            <td id="m-val-strat">—</td>
+          </tr>
+          <tr>
+            <td>Режим мани-менеджмента:</td>
+            <td id="m-val-bet-mode">Догон на компенсацию</td>
           </tr>
         </table>
       </div>
@@ -1806,43 +1793,6 @@ INDEX_HTML = """<!DOCTYPE html>
       <div id="manual-logs-viewer" class="log-container" style="height: 400px;">Логи ручного анализатора отсутствуют.</div>
     </div>
   </div>
-
-  <!-- TAB 5: BOT MENU -->
-  <div id="tab-botmenu" class="tab-content">
-    <div class="card" style="margin-bottom:16px;">
-      <div class="card-title">🎮 Интерактивное меню бота (stdin → analyzer_bot.py)</div>
-      <p style="color: var(--text-dim); font-size: 13px; margin-bottom: 12px;">
-        Кнопки эмулируют ввод в терминал бота. Если меню видно внизу — жмите Enter для старта.
-      </p>
-      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
-        <button class="btn" onclick="botSend('1\n')">[1] Стратегии</button>
-        <button class="btn" onclick="botSend('2\n')">[2] Мартингейл</button>
-        <button class="btn" onclick="botSend('3\n')">[3] Риск-менеджмент</button>
-        <button class="btn" onclick="botSend('4\n')">[4] Время</button>
-        <button class="btn" onclick="botSend('5\n')">[5] Пары</button>
-        <button class="btn" onclick="botSend('6\n')">[6] Новости</button>
-        <button class="btn" onclick="botSend('7\n')">[7] FlipCore</button>
-      </div>
-      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
-        <button class="btn btn-green" onclick="botSend('\n')">[Enter] ЗАПУСК ТОРГОВЛИ</button>
-        <button class="btn btn-blue" onclick="botSend('r\n')">[r] Сброс</button>
-        <button class="btn btn-red" onclick="botSend('q\n')">[q] Выход</button>
-      </div>
-      <div style="display:flex; gap:8px;">
-        <input id="bot-custom-input" type="text" class="form-control" placeholder="Произвольная команда (например '1')" style="flex:1;">
-        <button class="btn btn-blue" onclick="botSendCustom()">📤 Отправить</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>Вывод бота (screen log)</span>
-        <button class="btn" onclick="fetchBotScreen()">🔄 Обновить</button>
-      </div>
-      <div id="bot-screen-viewer" class="log-container" style="height:500px;">Загрузка...</div>
-    </div>
-  </div>
-
 </main>
 
 <div id="toast"></div>
@@ -1870,7 +1820,6 @@ INDEX_HTML = """<!DOCTYPE html>
     if (tab === 'logs') fetchBotLogs();
     if (tab === 'settings') loadConfig();
     if (tab === 'manual') { fetchManualStatus(); fetchManualLogs(); }
-    if (tab === 'botmenu') fetchBotScreen();
   }
 
   function toggleAutoScroll() {
@@ -2088,22 +2037,7 @@ INDEX_HTML = """<!DOCTYPE html>
   }
 
   // Poll Bot Logs
-  
-  async function fetchBotScreen() {
-    try {
-      const res = await fetch('/api/bot/screen');
-      const d = await res.json();
-      const el = document.getElementById('bot-screen-viewer');
-      if (el) {
-        el.innerHTML = d.html || 'Нет вывода.';
-        el.scrollTop = el.scrollHeight;
-      }
-    } catch (e) {
-      console.warn('fetchBotScreen error:', e);
-    }
-  }
-
-async function fetchBotLogs() {
+  async function fetchBotLogs() {
     try {
       const res = await fetch('/api/logs?lines=100');
       const d = await res.json();
@@ -2293,15 +2227,40 @@ async function fetchBotLogs() {
           if (mEl) mEl.innerText = d.hud.bet_mode_label;
         }
         document.getElementById('m-val-step').innerText = `Шаг ${d.hud.adaptive_step || 1} ($${(d.hud.adaptive_bet || 1.0).toFixed(2)})`;
-        const _sTrades = (d.hud.series_trades !== undefined) ? Number(d.hud.series_trades) : Math.max(0, Number(d.hud.adaptive_step || 1) - 1);
-        const _sPnl = (d.hud.adaptive_series_pnl !== undefined) ? Number(d.hud.adaptive_series_pnl) : 0;
-        const _pnlEl = document.getElementById('m-val-pnl');
-        if (_pnlEl) {
-          const _pnlStr = _sPnl > 0 ? `+$${_sPnl.toFixed(2)}` : (_sPnl < 0 ? `-$${Math.abs(_sPnl).toFixed(2)}` : '$0.00');
-          _pnlEl.innerText = `${_sTrades} / ${_pnlStr}`;
-          _pnlEl.style.color = _sPnl > 0 ? '#3fb950' : (_sPnl < 0 ? '#f85149' : 'var(--text-dim)');
-          _pnlEl.style.fontWeight = _sPnl !== 0 ? 'bold' : 'normal';
+
+        // Сделок в серии / PnL серии
+        const sTrades = d.hud.adaptive_series_trades !== undefined
+          ? d.hud.adaptive_series_trades
+          : (d.hud.series_trades !== undefined ? d.hud.series_trades : 0);
+
+        const sPnl = (d.hud.adaptive_series_pnl !== undefined && d.hud.adaptive_series_pnl !== null)
+          ? Number(d.hud.adaptive_series_pnl)
+          : ((d.hud.series_pnl !== undefined && d.hud.series_pnl !== null) ? Number(d.hud.series_pnl) : null);
+
+        const pnlEl = document.getElementById('m-val-pnl');
+        if (pnlEl) {
+          if (sPnl === null) {
+            pnlEl.innerText = '—';
+            pnlEl.style.color = 'var(--text-dim)';
+            pnlEl.style.fontWeight = 'normal';
+          } else {
+            const pnlFormatted = sPnl > 0
+              ? `+$${sPnl.toFixed(2)}`
+              : (sPnl < 0 ? `-$${Math.abs(sPnl).toFixed(2)}` : `$0.00`);
+            pnlEl.innerText = `${sTrades} / ${pnlFormatted}`;
+            if (sPnl > 0) {
+              pnlEl.style.color = '#3fb950';
+              pnlEl.style.fontWeight = 'bold';
+            } else if (sPnl < 0) {
+              pnlEl.style.color = '#f85149';
+              pnlEl.style.fontWeight = 'bold';
+            } else {
+              pnlEl.style.color = 'var(--text-dim)';
+              pnlEl.style.fontWeight = 'normal';
+            }
+          }
         }
+
         document.getElementById('m-val-counts').innerText = `${d.hud.win_trades || 0}W / ${d.hud.loss_trades || 0}L`;
 
         // 1. Винрейты и счетчики ручной сессии
@@ -2509,8 +2468,6 @@ def make_app() -> web.Application:
     app.router.add_post("/api/config", handle_api_config_post)
     # Bot lifecycle control
     app.router.add_post("/api/bot/{action}", handle_bot_control)
-    app.router.add_get("/api/bot/screen", handle_api_bot_screen)
-    app.router.add_post("/api/bot/send", handle_api_bot_send)
     # Manual analyzer control
     app.router.add_get("/api/manual/status", handle_manual_status)
     app.router.add_post("/api/manual/start", handle_manual_start)
