@@ -40,6 +40,7 @@ MANUAL_ACTION_FILE = BASE_DIR / "manual_action.txt"
 BOT_LOG_FILE = BASE_DIR / "analyzer_bot.log"
 BOT_SCREEN_LOG = Path("/tmp/bot_screen.log")
 MANUAL_LOG_FILE = BASE_DIR / "analyzer_manual.log"
+MANUAL_SCREEN_LOG = Path("/tmp/manual_screen.log")
 PAUSE_FLAG = BASE_DIR / "pause.flag"
 STOP_FLAG = BASE_DIR / "stop.flag"
 
@@ -921,7 +922,7 @@ async def handle_manual_action(request: web.Request) -> web.Response:
 
 
 async def handle_manual_start(request: web.Request) -> web.Response:
-    """RU: Запуск analyzer_manual.py с аргументами (--auto, --top, pair)."""
+    """RU: Запуск analyzer_manual.py в screen с TTY (для ручного режима)."""
     if is_manual_running():
         return web.json_response({"success": False, "message": "Ручной анализатор уже запущен"})
 
@@ -937,7 +938,6 @@ async def handle_manual_start(request: web.Request) -> web.Response:
     multiplier = body.get("multiplier")
     max_steps = body.get("max_steps")
 
-    # Сохраняем выбранный режим мани-менеджмента в config.json перед запуском
     if bet_mode or start_bet is not None or multiplier is not None or max_steps is not None:
         cfg = load_json_safe(CONFIG_FILE)
         if bet_mode:
@@ -962,59 +962,112 @@ async def handle_manual_start(request: web.Request) -> web.Response:
                 cfg["adaptive_max_steps"] = int(max_steps)
         save_json_safe(CONFIG_FILE, cfg)
 
-    py_exec = sys.executable
-
-    args = [py_exec, "analyzer_manual.py"]
     if mode == "auto":
-        args.append("--auto")
+        arg_str = "--auto"
     elif mode == "top":
-        args.extend(["--top", str(body.get("top_count", 5))])
+        arg_str = f"--top {body.get('top_count', 5)}"
     elif mode == "pair" and pair:
-        args.append(pair)
+        arg_str = pair
     else:
-        args.append("--auto")
+        arg_str = "--auto"
 
-    with open(MANUAL_LOG_FILE, "a", encoding="utf-8") as out:
-        subprocess.Popen(args, cwd=str(BASE_DIR), stdout=out, stderr=out, start_new_session=True)
+    subprocess.run(["screen", "-X", "-S", "manual", "quit"], capture_output=True)
+    subprocess.run(["screen", "-wipe"], capture_output=True)
+    await asyncio.sleep(0.5)
 
-    await asyncio.sleep(1.0)
+    if MANUAL_SCREEN_LOG.exists():
+        try:
+            MANUAL_SCREEN_LOG.unlink()
+        except Exception:
+            pass
+
+    screen_cmd = (
+        f"screen -dmS manual -L -Logfile {MANUAL_SCREEN_LOG} "
+        f"bash -c 'cd {BASE_DIR} && source venv/bin/activate && "
+        f"python3 analyzer_manual.py {arg_str}; exec bash'"
+    )
+    subprocess.run(screen_cmd, shell=True)
+
+    await asyncio.sleep(2.0)
     return web.json_response({
         "success": True,
-        "message": f"Ручной анализатор запущен: {' '.join(args[1:])}",
+        "message": f"Ручной анализатор запущен в screen: analyzer_manual.py {arg_str}",
         "pid": get_process_pid("analyzer_manual.py")
     })
 
 
 async def handle_manual_stop(request: web.Request) -> web.Response:
-    """RU: Остановка ручного анализатора."""
+    """RU: Остановка ручного анализатора + kill screen-сессии manual."""
     pid = get_process_pid("analyzer_manual.py")
-    if not pid:
-        return web.json_response({"success": False, "message": "Ручной анализатор не запущен"})
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            await asyncio.sleep(0.5)
+            if is_manual_running():
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    subprocess.run(["screen", "-X", "-S", "manual", "quit"], capture_output=True)
+    subprocess.run(["screen", "-wipe"], capture_output=True)
+    return web.json_response({"success": True, "message": "Ручной анализатор остановлен"})
 
+
+async def handle_manual_key(request: web.Request) -> web.Response:
+    """RU: Отправить клавишу в TTY ручного анализатора через screen stuff."""
     try:
-        os.kill(pid, signal.SIGTERM)
-        await asyncio.sleep(1.0)
-        if is_manual_running():
-            os.kill(pid, signal.SIGKILL)
-        return web.json_response({"success": True, "message": "Ручной анализатор остановлен"})
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    key = str(data.get("key", ""))
+    if not key:
+        return web.json_response({"error": "empty key"}, status=400)
+    try:
+        subprocess.run(
+            ["screen", "-S", "manual", "-p", "0", "-X", "stuff", key],
+            capture_output=True, timeout=5
+        )
+        return web.json_response({"success": True, "sent": key})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
 
 async def handle_manual_logs(request: web.Request) -> web.Response:
-    """RU: Возвращает последние строки analyzer_manual.log."""
-    raw_lines = read_file_tail(MANUAL_LOG_FILE, 100)
+    """RU: Логи ручного анализатора (screen log или analyzer_manual.log)."""
+    try:
+        limit = int(request.query.get("lines", 100))
+    except ValueError:
+        limit = 100
+
+    _src = MANUAL_SCREEN_LOG if MANUAL_SCREEN_LOG.exists() else MANUAL_LOG_FILE
+    raw_lines = read_file_tail(_src, limit)
     html_lines = [ansi_to_html(line.rstrip("\r\n")) for line in raw_lines]
     return web.json_response({
-        "file": str(MANUAL_LOG_FILE.name),
+        "file": str(_src.name),
         "count": len(raw_lines),
-        "html": "<br>\n".join(html_lines)
+        "html": "<br>\n".join(html_lines),
+        "raw": "".join(raw_lines)
     })
 
 
-# =====================================================================
-# EMBEDDED SINGLE-PAGE WEB INTERFACE (HTML + CSS + JAVASCRIPT)
-# =====================================================================
+async def handle_api_bot_screen(request: web.Request) -> web.Response:
+    """RU: Последние строки вывода бота (screen log/hardcopy)."""
+    text = read_screen_log(80)
+    return web.json_response({"text": text, "html": ansi_to_html(text)})
+
+
+async def handle_api_bot_send(request: web.Request) -> web.Response:
+    """RU: Отправить произвольный текст в stdin бота (эмуляция ввода)."""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    text_in = str(data.get("text", ""))
+    if not text_in:
+        return web.json_response({"error": "empty text"}, status=400)
+    ok = send_to_bot(text_in)
+    return web.json_response({"success": ok, "sent": text_in})
+
+
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -2435,27 +2488,6 @@ async function fetchBotLogs() {
 """
 
 
-
-
-async def handle_api_bot_screen(request: web.Request) -> web.Response:
-    """RU: Последние строки вывода бота (screen log/hardcopy)."""
-    text = read_screen_log(80)
-    return web.json_response({"text": text, "html": ansi_to_html(text)})
-
-
-async def handle_api_bot_send(request: web.Request) -> web.Response:
-    """RU: Отправить произвольный текст в stdin бота (эмуляция ввода)."""
-    try:
-        data = await request.json()
-    except Exception:
-        return web.json_response({"error": "invalid json"}, status=400)
-    text_in = str(data.get("text", ""))
-    if not text_in:
-        return web.json_response({"error": "empty text"}, status=400)
-    ok = send_to_bot(text_in)
-    return web.json_response({"success": ok, "sent": text_in})
-
-
 async def handle_index(request: web.Request) -> web.Response:
     """RU: Возвращает HTML-страницу веб-панели."""
     return web.Response(text=INDEX_HTML, content_type="text/html", charset="utf-8")
@@ -2484,6 +2516,7 @@ def make_app() -> web.Application:
     app.router.add_post("/api/manual/start", handle_manual_start)
     app.router.add_post("/api/manual/stop", handle_manual_stop)
     app.router.add_get("/api/manual/logs", handle_manual_logs)
+    app.router.add_post("/api/manual/key", handle_manual_key)
     app.router.add_post("/api/manual/action", handle_manual_action)
     return app
 
