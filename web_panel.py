@@ -1886,18 +1886,18 @@ INDEX_HTML = """<!DOCTYPE html>
         Кнопки эмулируют ввод в терминал бота. Если меню видно внизу — жмите Enter для старта.
       </p>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
-        <button class="btn" onclick="botSend('1\n')">[1] Стратегии</button>
-        <button class="btn" onclick="botSend('2\n')">[2] Мартингейл</button>
-        <button class="btn" onclick="botSend('3\n')">[3] Риск-менеджмент</button>
-        <button class="btn" onclick="botSend('4\n')">[4] Время</button>
-        <button class="btn" onclick="botSend('5\n')">[5] Пары</button>
-        <button class="btn" onclick="botSend('6\n')">[6] Новости</button>
-        <button class="btn" onclick="botSend('7\n')">[7] FlipCore</button>
+        <button class="btn" onclick="botSend('1\\n')">[1] Стратегии</button>
+        <button class="btn" onclick="botSend('2\\n')">[2] Мартингейл</button>
+        <button class="btn" onclick="botSend('3\\n')">[3] Риск-менеджмент</button>
+        <button class="btn" onclick="botSend('4\\n')">[4] Время</button>
+        <button class="btn" onclick="botSend('5\\n')">[5] Пары</button>
+        <button class="btn" onclick="botSend('6\\n')">[6] Новости</button>
+        <button class="btn" onclick="botSend('7\\n')">[7] FlipCore</button>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
-        <button class="btn btn-green" onclick="botSend('\n')">[Enter] ЗАПУСК ТОРГОВЛИ</button>
-        <button class="btn btn-blue" onclick="botSend('r\n')">[r] Сброс</button>
-        <button class="btn btn-red" onclick="botSend('q\n')">[q] Выход</button>
+        <button class="btn btn-green" onclick="botSend('\\n')">[Enter] ЗАПУСК ТОРГОВЛИ</button>
+        <button class="btn btn-blue" onclick="botSend('r\\n')">[r] Сброс</button>
+        <button class="btn btn-red" onclick="botSend('q\\n')">[q] Выход</button>
       </div>
       <div style="display:flex; gap:8px;">
         <input id="bot-custom-input" type="text" class="form-control" placeholder="Произвольная команда (например '1')" style="flex:1;">
@@ -2556,7 +2556,7 @@ INDEX_HTML = """<!DOCTYPE html>
       const res = await fetch('/api/bot/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text }) });
       const d = await res.json();
       if (d.success) {
-        showToast('Отправлено: ' + text.replace('\n', '⏎'));
+        showToast('Отправлено: ' + text.replace('\\n', '⏎'));
         setTimeout(fetchBotScreen, 500);
       } else {
         showToast('Ошибка: ' + (d.error || 'unknown'), true);
@@ -2567,7 +2567,7 @@ INDEX_HTML = """<!DOCTYPE html>
   async function botSendCustom() {
     const inp = document.getElementById('bot-custom-input');
     if (!inp.value) return;
-    await botSend(inp.value + '\n');
+    await botSend(inp.value + '\\n');
     inp.value = '';
   }
 
