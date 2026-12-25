@@ -24,6 +24,7 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from BinaryOptionsToolsV2 import PocketOptionAsync, PocketOptionError
@@ -363,6 +364,7 @@ class Trader:
         self.stopper = StopChecker()
         self.state: Optional[TraderState] = None
         self.empty_candles_count = 0
+        self._empty_cycles = 0
         self.initial_balance = 0.0
         self.reference_balance = 0.0
         self.take_profit_target_usd = None
@@ -800,6 +802,7 @@ class Trader:
                     # 1. Сначала проверяем текущую пару серии
                     cur_probe = await scan_single_candidate(client, current_pair, force_refresh=True)
                     if cur_probe.get("signal") in ("CALL", "PUT"):
+                        self._empty_cycles = 0
                         target_pair = current_pair
                         target_signal = cur_probe["signal"]
                         target_price = cur_probe["price"]
@@ -818,6 +821,7 @@ class Trader:
                             target_signal = best_other["signal"]
                             target_price = best_other["price"]
                             self.state.set_current_pair(target_pair, reason=f"догон шага {cur_step}")
+                            self._empty_cycles = 0
                             self.state.current_payout = best_other.get("payout")
                             logger.info(
                                 f"   🔄 Перенос догона Шаг {cur_step} на пару {target_pair} -> {target_signal} @ {target_price} "
@@ -825,6 +829,14 @@ class Trader:
                             )
                         else:
                             logger.info(f"   ⏸ Нет сигнала ни на текущей паре, ни на остальных {len(other_pairs)} парах — пауза 2с")
+                            self._empty_cycles += 1
+                            if self._empty_cycles >= 5:
+                                Path("pause.flag").touch()
+                                logger.warning(f"Rate limit suspected: {self._empty_cycles} пустых циклов подряд — пауза 30 мин")
+                                await self.stopper.sleep(30 * 60)
+                                Path("pause.flag").unlink(missing_ok=True)
+                                self._empty_cycles = 0
+                                continue
                             await self.stopper.sleep(2)
                             continue
                 else:
@@ -832,6 +844,7 @@ class Trader:
                     logger.info(f"\n🔎 [ПОИСК ВХОДА (ШАГ 1)] Параллельное сканирование {len(self.state.pairs)} пар (батчами по 3)...")
                     best = await find_best_signal_sequential(client, self.state.pairs, stopper=self.stopper)
                     if best:
+                        self._empty_cycles = 0
                         target_pair = best["pair"]
                         target_signal = best["signal"]
                         target_price = best["price"]
@@ -843,6 +856,14 @@ class Trader:
                         )
                     else:
                         logger.info("   ⏸ Нет сигналов по всем парам — пауза 2с")
+                        self._empty_cycles += 1
+                        if self._empty_cycles >= 5:
+                            Path("pause.flag").touch()
+                            logger.warning(f"Rate limit suspected: {self._empty_cycles} пустых циклов подряд — пауза 30 мин")
+                            await self.stopper.sleep(30 * 60)
+                            Path("pause.flag").unlink(missing_ok=True)
+                            self._empty_cycles = 0
+                            continue
                         await self.stopper.sleep(2)
                         continue
 
