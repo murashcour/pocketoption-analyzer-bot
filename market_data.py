@@ -24,6 +24,44 @@ from candles import get_close
 from config_manager import logger
 
 # =====================================================================
+# [Arena.ai Agent / Rate Limiter (200ms) & Fresh Candles Tracker]
+# RU: Ограничение частоты запросов к PocketOption: не чаще 1 запроса в 200 мс (5/сек).
+#     Отслеживание времени последнего успешного получения свечей (>= 50 шт).
+# =====================================================================
+_RATE_LIMIT_LOCK = asyncio.Lock()
+_LAST_REQUEST_TS = 0.0
+_MIN_REQUEST_INTERVAL = 0.200  # 200 мс = максимум 5 запросов/сек
+_LAST_CANDLES_OK_TS = time.time()
+
+
+def get_last_candles_ok_ts() -> float:
+    """RU: Метка времени последнего успешного получения свечей (>= 50 шт)."""
+    return _LAST_CANDLES_OK_TS
+
+
+def set_last_candles_ok_ts(ts: float):
+    global _LAST_CANDLES_OK_TS
+    _LAST_CANDLES_OK_TS = ts
+
+
+def mark_candles_ok():
+    """RU: Фиксация успешного получения свечей (не менее 50)."""
+    global _LAST_CANDLES_OK_TS
+    _LAST_CANDLES_OK_TS = time.time()
+
+
+async def _rate_limit_wait():
+    """RU: Троттлинг запросов к API PocketOption: пауза при интервале < 200 мс."""
+    global _LAST_REQUEST_TS
+    async with _RATE_LIMIT_LOCK:
+        now = time.time()
+        elapsed = now - _LAST_REQUEST_TS
+        if elapsed < _MIN_REQUEST_INTERVAL:
+            await asyncio.sleep(_MIN_REQUEST_INTERVAL - elapsed)
+        _LAST_REQUEST_TS = time.time()
+
+
+# =====================================================================
 # [Arena.ai Agent / Глобальный кэш свечей]
 # RU: Глобальный кэш свечей: {pair: (timestamp, candles), (pair, period): (timestamp, candles)}.
 # EN: Global candle cache eliminating WebSocket serialization bottlenecks.
@@ -97,29 +135,43 @@ def _merge_candles(old_candles: list, new_candles: list, max_candles: int = 150)
 # EN: Raw historical candle retrieval without caching layer.
 # =====================================================================
 async def _fetch_candles_raw(client, asset: str, period: int, count: int) -> List:
+    await _rate_limit_wait()
+
+    # 1. Попытка через client.candles_many (BinaryOptionsToolsV2 >= 0.2.18, без stream ceiling)
+    if hasattr(client, "candles_many"):
+        try:
+            feed = await client.candles_many([asset], period, count=count)
+            if isinstance(feed, dict) and asset in feed:
+                res = feed[asset]
+                if isinstance(res, (list, tuple)) and len(res) > 0:
+                    return list(res)
+            elif isinstance(feed, (list, tuple)) and len(feed) > 0:
+                return list(feed)
+        except Exception as e:
+            logger.debug(f"candles_many([{asset}], {period}): {e}")
+
+    # 2. Fallback: get_candles_live
     try:
         if hasattr(client, "get_candles_live"):
             result = []
             async for closed, forming in client.get_candles_live(asset, period, count):
-                if isinstance(closed, list):
-                    result.extend(closed)
-                if isinstance(forming, dict):
-                    result.append(forming)
-                if len(result) >= count:
+                if closed:
+                    result = closed
                     break
             if result:
-                return result[:count]
+                return list(result)
     except Exception as e:
         logger.debug(f"get_candles_live({asset}, {period}): {e}")
 
+    # 3. Fallback: классический get_candles
     try:
-        result = await client.get_candles(asset, period, count)
-        if isinstance(result, (list, tuple)) and len(result) > 0:
-            return list(result)
+        if hasattr(client, "get_candles"):
+            result = await client.get_candles(asset, period, count)
+            if isinstance(result, (list, tuple)) and len(result) > 0:
+                return list(result)
     except Exception as e:
         logger.debug(f"get_candles({asset}, {period}): {e}")
     return []
-
 
 # =====================================================================
 # [Arena.ai Agent / Патч: fetch_candles с жестким кэшированием (30с)]
@@ -141,10 +193,9 @@ async def fetch_candles(client, asset: str, period: int = 60, count: int = 100, 
     now = time.time()
     cache_key = (asset, period)
 
-# Добавляем определение переменной
-    effective_ttl = 30.0 
+    effective_ttl = 30.0
 
-# 1. Проверяем наличие в кэше
+    # 1. Проверяем наличие в кэше
     cached_entry = _CANDLES_CACHE.get(cache_key) or _CANDLES_CACHE.get(asset)
 
     if cached_entry and not force_refresh:
@@ -153,7 +204,10 @@ async def fetch_candles(client, asset: str, period: int = 60, count: int = 100, 
 
         # 2. Если прошло меньше 30 секунд — возвращаем из кэша БЕЗ запроса к API
         if elapsed < effective_ttl and cached_candles and len(cached_candles) >= 30:
-            return cached_candles[-count:] if len(cached_candles) > count else cached_candles
+            ret = cached_candles[-count:] if len(cached_candles) > count else cached_candles
+            if len(ret) >= 50:
+                mark_candles_ok()
+            return ret
 
         # 3. Если прошло >= 30 секунд — запрашиваем ТОЛЬКО 5 свечей для быстрого обновления
         if cached_candles and len(cached_candles) >= 30:
@@ -162,10 +216,16 @@ async def fetch_candles(client, asset: str, period: int = 60, count: int = 100, 
                 merged = _merge_candles(cached_candles, new_5)
                 _CANDLES_CACHE[cache_key] = (now, merged)
                 _CANDLES_CACHE[asset] = (now, merged)
-                return merged[-count:] if len(merged) > count else merged
+                ret = merged[-count:] if len(merged) > count else merged
+                if len(ret) >= 50:
+                    mark_candles_ok()
+                return ret
             else:
                 # В случае сетевой задержки возвращаем имеющийся кэш
-                return cached_candles[-count:] if len(cached_candles) > count else cached_candles
+                ret = cached_candles[-count:] if len(cached_candles) > count else cached_candles
+                if len(ret) >= 50:
+                    mark_candles_ok()
+                return ret
 
     # 4. Первичный запрос (первый круг, кэша еще нет) — запрашиваем полную историю (count)
     req_count = max(count, 100)
@@ -173,10 +233,12 @@ async def fetch_candles(client, asset: str, period: int = 60, count: int = 100, 
     if raw:
         _CANDLES_CACHE[cache_key] = (now, raw)
         _CANDLES_CACHE[asset] = (now, raw)
-        return raw[-count:] if len(raw) > count else raw
+        ret = raw[-count:] if len(raw) > count else raw
+        if len(ret) >= 50:
+            mark_candles_ok()
+        return ret
 
     return []
-
 
 # =====================================================================
 # [DeepSeek / Исходный код: SAFE_BALANCE]

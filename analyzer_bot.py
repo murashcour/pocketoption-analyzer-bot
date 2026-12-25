@@ -103,6 +103,8 @@ from pairs_manager import (
     update_sr_cci_stats_if_needed,
 )
 from market_data import (
+    get_last_candles_ok_ts,
+    set_last_candles_ok_ts,
     _check_momentum,
     _safe_get_balance,
     _wait_candle_start,
@@ -365,6 +367,7 @@ class Trader:
         self.state: Optional[TraderState] = None
         self.empty_candles_count = 0
         self._empty_cycles = 0
+        self._last_candles_ok_ts = time.time()
         self.initial_balance = 0.0
         self.reference_balance = 0.0
         self.take_profit_target_usd = None
@@ -803,6 +806,8 @@ class Trader:
                     cur_probe = await scan_single_candidate(client, current_pair, force_refresh=True)
                     if cur_probe.get("signal") in ("CALL", "PUT"):
                         self._empty_cycles = 0
+                        self._last_candles_ok_ts = time.time()
+                        self._last_candles_ok_ts = time.time()
                         target_pair = current_pair
                         target_signal = cur_probe["signal"]
                         target_price = cur_probe["price"]
@@ -822,21 +827,31 @@ class Trader:
                             target_price = best_other["price"]
                             self.state.set_current_pair(target_pair, reason=f"догон шага {cur_step}")
                             self._empty_cycles = 0
+                            self._last_candles_ok_ts = time.time()
+                            self._last_candles_ok_ts = time.time()
                             self.state.current_payout = best_other.get("payout")
                             logger.info(
                                 f"   🔄 Перенос догона Шаг {cur_step} на пару {target_pair} -> {target_signal} @ {target_price} "
                                 f"(Стек сохранен: Шаг {cur_step}, Ставка ${self.state.adaptive_bet:.2f}, PnL: ${self.state.adaptive_series_pnl:+.2f})"
                             )
                         else:
-                            logger.info(f"   ⏸ Нет сигнала ни на текущей паре, ни на остальных {len(other_pairs)} парах — пауза 2с")
                             self._empty_cycles += 1
-                            if self._empty_cycles >= 5:
+                            if self._empty_cycles % 15 == 0:
+                                logger.info(f"   ⏸ Нет сигнала ни на текущей паре, ни на остальных {len(other_pairs)} парах (цикл {self._empty_cycles}) — пауза 2с")
+                            else:
+                                logger.info(f"   ⏸ Нет сигнала ни на текущей паре, ни на остальных {len(other_pairs)} парах — пауза 2с")
+
+                            last_ok = get_last_candles_ok_ts()
+                            self._last_candles_ok_ts = max(self._last_candles_ok_ts, last_ok)
+                            if time.time() - self._last_candles_ok_ts > 15 * 60:
                                 Path("pause.flag").touch()
-                                logger.warning(f"Rate limit suspected: {self._empty_cycles} пустых циклов подряд — пауза 30 мин")
+                                logger.warning("Rate limit suspected: 15 мин без свечей — пауза 30 мин")
                                 await self.stopper.sleep(30 * 60)
                                 Path("pause.flag").unlink(missing_ok=True)
-                                self._empty_cycles = 0
+                                self._last_candles_ok_ts = time.time()
+                                set_last_candles_ok_ts(self._last_candles_ok_ts)
                                 continue
+
                             await self.stopper.sleep(2)
                             continue
                 else:
@@ -845,6 +860,8 @@ class Trader:
                     best = await find_best_signal_sequential(client, self.state.pairs, stopper=self.stopper)
                     if best:
                         self._empty_cycles = 0
+                        self._last_candles_ok_ts = time.time()
+                        self._last_candles_ok_ts = time.time()
                         target_pair = best["pair"]
                         target_signal = best["signal"]
                         target_price = best["price"]
@@ -855,15 +872,23 @@ class Trader:
                             f"(WR 48ч: {best['wr']:.1f}%, Payout: {best['payout']}%)"
                         )
                     else:
-                        logger.info("   ⏸ Нет сигналов по всем парам — пауза 2с")
                         self._empty_cycles += 1
-                        if self._empty_cycles >= 5:
+                        if self._empty_cycles % 15 == 0:
+                            logger.info(f"   ⏸ Нет сигналов по всем парам (цикл {self._empty_cycles}) — пауза 2с")
+                        else:
+                            logger.info("   ⏸ Нет сигналов по всем парам — пауза 2с")
+
+                        last_ok = get_last_candles_ok_ts()
+                        self._last_candles_ok_ts = max(self._last_candles_ok_ts, last_ok)
+                        if time.time() - self._last_candles_ok_ts > 15 * 60:
                             Path("pause.flag").touch()
-                            logger.warning(f"Rate limit suspected: {self._empty_cycles} пустых циклов подряд — пауза 30 мин")
+                            logger.warning("Rate limit suspected: 15 мин без свечей — пауза 30 мин")
                             await self.stopper.sleep(30 * 60)
                             Path("pause.flag").unlink(missing_ok=True)
-                            self._empty_cycles = 0
+                            self._last_candles_ok_ts = time.time()
+                            set_last_candles_ok_ts(self._last_candles_ok_ts)
                             continue
+
                         await self.stopper.sleep(2)
                         continue
 
