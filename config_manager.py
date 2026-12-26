@@ -40,6 +40,8 @@ CFG = {}
 # EN: Default master configuration dictionary for all bot subsystems.
 # =====================================================================
 DEFAULT_CONFIG = {
+    "min_ev": 0.05,
+    "min_total_trades": 5,
     "history_updater_enabled": True,
     "history_update_interval_min": 15,
     "history_update_count": 50,

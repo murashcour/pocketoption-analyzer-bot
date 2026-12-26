@@ -210,5 +210,7 @@
   "history_updater_enabled": true,
   "history_update_interval_min": 15,
   "history_update_count": 50,
-  "history_update_pairs_limit": "state"
+  "history_update_pairs_limit": "state",
+  "min_ev": 0.05,
+  "min_total_trades": 5
 }

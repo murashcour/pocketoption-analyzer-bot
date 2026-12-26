@@ -151,8 +151,19 @@ async def _ensure_good_payout(client, pair: str, step_name: str, state, stopper)
 # EN: Load and periodically recalculate backtest winrates from historical CSV data (48h).
 # =====================================================================
 _STATS_CACHE = {}
+_STATS_DETAILS_CACHE = {}
 _STATS_CACHE_MTIME = 0
 _STATS_CACHE_FILE = ""
+
+
+def calc_ev(winrate: float, payout: float) -> float:
+    """
+    RU: Расчет математического ожидания (Expected Value) на $1 ставки:
+        EV = (WR / 100) * (payout / 100) - (1 - WR / 100)
+    """
+    wr_ratio = winrate / 100.0
+    payout_ratio = payout / 100.0
+    return (wr_ratio * payout_ratio) - (1.0 - wr_ratio)
 
 
 def _resolve_stats_file(strategy_mode: Optional[str] = None) -> str:
@@ -188,6 +199,7 @@ def _get_all_cached_stats(filename: Optional[str] = None) -> dict:
             data = json.load(f)
 
         parsed = {}
+        parsed_details = {}
         for pair, st in data.items():
             wr = None
             if isinstance(st, dict):
@@ -203,14 +215,28 @@ def _get_all_cached_stats(filename: Optional[str] = None) -> dict:
                 wr = float(st)
             if wr is not None:
                 parsed[pair] = wr
+                parsed_details[pair] = {
+                    "winrate": wr,
+                    "total": int(st.get("total", st.get("wins", 0) + st.get("losses", 0))) if isinstance(st, dict) else 999,
+                    "wins": int(st.get("wins", 0)) if isinstance(st, dict) else 0,
+                    "losses": int(st.get("losses", 0)) if isinstance(st, dict) else 0,
+                }
 
         _STATS_CACHE = parsed
+        _STATS_DETAILS_CACHE = parsed_details
         _STATS_CACHE_MTIME = mtime
         _STATS_CACHE_FILE = target_file
         return _STATS_CACHE
     except Exception as e:
         logger.error(f"❌ Ошибка чтения {target_file}: {e}")
         return {}
+
+
+def get_pair_stat_details(pair: str, strategy_mode: Optional[str] = None) -> dict:
+    """RU: Получение детальной статистики пары (winrate, total, wins, losses)."""
+    target_file = _resolve_stats_file(strategy_mode)
+    _get_all_cached_stats(filename=target_file)
+    return _STATS_DETAILS_CACHE.get(pair, {})
 
 
 def _load_pair_stats(min_winrate: Optional[float] = None, filename: Optional[str] = None, verbose: bool = True) -> dict:
@@ -479,13 +505,16 @@ def update_pair_stats_if_needed(strategy_mode: Optional[str] = None, force: bool
 update_sr_cci_stats_if_needed = update_pair_stats_if_needed
 
 
-def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None) -> list:
+def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None, payouts: Optional[dict] = None) -> list:
     if not CFG.get("pair_stats_enabled", True):
         logger.info("ℹ️ [WR-ФИЛЬТР] Фильтрация по истории отключена в настройках (pair_stats_enabled = False)")
         return pairs
 
     cfg_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
-    threshold = float(min_winrate) if (min_winrate is not None and float(min_winrate) > 0.0) else cfg_wr
+    threshold_wr = float(min_winrate) if (min_winrate is not None and float(min_winrate) > 0.0) else cfg_wr
+    min_ev = float(CFG.get("min_ev", 0.05))
+    min_total = int(CFG.get("min_total_trades", 5))
+
     stats_file = _resolve_stats_file()
     all_stats = _get_all_cached_stats(filename=stats_file)
     if not all_stats and stats_file != "pair_stats.json":
@@ -495,40 +524,64 @@ def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None) -> 
         logger.warning(f"⚠ [WR-ФИЛЬТР] Статистика бэктеста {stats_file} пуста или не найдена — фильтр по Winrate не применён")
         return pairs
 
-    good = {p: wr for p, wr in all_stats.items() if wr >= threshold}
-    filtered = [p for p in pairs if p in good]
+    accepted = []
+    payout_dict = payouts or {}
+
+    for p in pairs:
+        details = get_pair_stat_details(p)
+        wr = details.get("winrate", all_stats.get(p))
+        total_trades = details.get("total", 0)
+
+        if wr is None or wr < threshold_wr:
+            continue
+
+        if total_trades < min_total:
+            logger.info(f"[EV-ФИЛЬТР] {p}: WR {wr:.1f}%, total {total_trades} < {min_total} — пропущена")
+            continue
+
+        payout = payout_dict.get(p)
+        if payout is None and p in _PAYOUT_CACHE:
+            payout = _PAYOUT_CACHE[p][1]
+
+        if payout is not None:
+            ev = calc_ev(wr, payout)
+            if ev >= min_ev:
+                logger.info(f"[EV-ФИЛЬТР] {p}: WR {wr:.1f}%, payout {payout:.0f}%, EV {ev:+.3f} — принята")
+                accepted.append((p, ev, wr))
+            else:
+                logger.info(f"[EV-ФИЛЬТР] {p}: WR {wr:.1f}%, payout {payout:.0f}%, EV {ev:+.3f} — пропущена")
+        else:
+            accepted.append((p, 0.0, wr))
+
+    filtered = [p for p, ev, wr in accepted]
 
     logger.info(
-        f"📊 [WR-ФИЛЬТР] Загружено {len(all_stats)} пар из {stats_file}. "
-        f"Подходят под WR ≥ {threshold:.1f}%: {len(filtered)}/{len(pairs)} пар"
+        f"📊 [ФИЛЬТР ПАР] Загружено {len(all_stats)} пар из {stats_file}. "
+        f"Подходят под WR ≥ {threshold_wr:.1f}%, total ≥ {min_total}, EV ≥ {min_ev:+.2f}: {len(filtered)}/{len(pairs)} пар"
     )
 
-    # Если после фильтра осталось меньше 2 пар (0 или 1), делаем fallback на топ пар по WR (НЕ сбрасывая ко всем 79 парам)
+    # Если после фильтра осталось меньше 2 пар (0 или 1), делаем fallback на топ пар по EV
     if len(filtered) < 2:
         logger.warning(
-            f"⚠ [WR-ФИЛЬТР] С порогом ≥ {threshold:.1f}% осталось {len(filtered)} пар — fallback на топ пар по Winrate"
+            f"⚠ [EV-ФИЛЬТР] С порогом EV ≥ {min_ev:+.2f} осталось {len(filtered)} пар — fallback на топ пар по EV"
         )
-        sorted_pairs = sorted(
-            [p for p in pairs if p in all_stats],
-            key=lambda x: all_stats.get(x, 0.0),
-            reverse=True
-        )
-        if sorted_pairs:
-            fallback = sorted_pairs[:max(4, min(10, len(pairs)))]
-            top_info = ", ".join([f"{p} ({all_stats[p]:.1f}%)" for p in fallback])
-            logger.info(f"🔄 Fallback (топ Winrate): {top_info}")
+        candidates = []
+        for p in pairs:
+            if p in all_stats:
+                wr = all_stats[p]
+                pay = payout_dict.get(p, _PAYOUT_CACHE.get(p, (0, 80.0))[1])
+                ev = calc_ev(wr, pay)
+                candidates.append((p, ev, wr))
+
+        candidates.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        if candidates:
+            fallback = [p for p, ev, wr in candidates[:max(4, min(10, len(pairs)))]]
+            top_info = ", ".join([f"{p} (WR: {all_stats[p]:.1f}%, EV: {calc_ev(all_stats[p], payout_dict.get(p, 80.0)):+.2f})" for p in fallback])
+            logger.info(f"🔄 Fallback (топ EV): {top_info}")
             return fallback
-        logger.warning("⚠ [WR-ФИЛЬТР] Нет данных в бэктесте для fallback — сохраняю текущий список")
         return pairs
 
-    dropped = [p for p in pairs if p not in good]
-    if dropped:
-        logger.info(
-            f"📊 [WR-ФИЛЬТР ({threshold:.1f}%)] Отобрано {len(filtered)} пар. "
-            f"Отсеяно {len(dropped)}: {dropped[:5]}{'...' if len(dropped) > 5 else ''}"
-        )
     return filtered
-
 
 # =====================================================================
 # [DeepSeek / Исходный код]
@@ -581,6 +634,7 @@ async def load_currency_pairs(client) -> List[str]:
     logger.info(f"📋 Кандидатов пар: OTC={len(candidates_otc)}, REAL={len(candidates_real)}")
 
     pairs = []
+    payout_map = {}
     total = len(candidates_otc) + len(candidates_real)
     i = 0
 
@@ -602,6 +656,7 @@ async def load_currency_pairs(client) -> List[str]:
             if pay < p_min_real or pay > p_max_real:
                 continue
 
+        payout_map[sym] = pay
         pairs.append(sym)
         if i % 15 == 0:
             logger.info(f"   ...проверено {i}/{total} пар")
@@ -611,7 +666,7 @@ async def load_currency_pairs(client) -> List[str]:
     logger.info(f"📋 Прошли фильтр payout: {len(pairs)} пар (OTC: {len(otc_in)}, REAL: {len(real_in)})")
 
     min_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
-    return _filter_pairs_by_stats(pairs, min_wr)
+    return _filter_pairs_by_stats(pairs, min_wr, payouts=payout_map)
 
 # =====================================================================
 # [Arena.ai Agent / Последовательный сканер с кэшированием]
@@ -619,13 +674,37 @@ async def load_currency_pairs(client) -> List[str]:
 # EN: Sequential candidate pair scanning (no asyncio.gather) leveraging _CANDLES_CACHE.
 # =====================================================================
 async def scan_single_candidate(client, pair: str, force_refresh: bool = False) -> dict:
-    """RU: Быстрый опрос пары: проверка payout + расчет сигнала стратегии."""
+    """RU: Опрос пары: проверка payout + расчет сигнала стратегии (с поддержкой force_refresh)."""
     try:
         from strategy_orchestrator import full_analysis
         pay = await check_payout(client, pair)
         pmin, pmax = get_payout_range(pair)
         if pay is None or pay < pmin or pay > pmax:
             return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "BAD_PAYOUT", "wr": 0.0}
+
+        # EV-фильтр на лету перед проверкой стратегии
+        if CFG.get("pair_stats_enabled", True):
+            details = get_pair_stat_details(pair)
+            wr = details.get("winrate", get_pair_winrate(pair))
+            total_trades = details.get("total", 0)
+            min_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
+            min_total = int(CFG.get("min_total_trades", 5))
+            min_ev = float(CFG.get("min_ev", 0.05))
+
+            if wr is not None:
+                if wr < min_wr:
+                    return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "LOW_WR", "wr": wr}
+
+                if total_trades < min_total:
+                    logger.info(f"[EV-ФИЛЬТР] {pair}: total {total_trades} < {min_total} — пропущена")
+                    return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "LOW_TOTAL", "wr": wr}
+
+                ev = calc_ev(wr, pay)
+                if ev < min_ev:
+                    logger.info(f"[EV-ФИЛЬТР] {pair}: WR {wr:.1f}%, payout {pay:.0f}%, EV {ev:+.3f} — пропущена")
+                    return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "LOW_EV", "wr": wr}
+                else:
+                    logger.info(f"[EV-ФИЛЬТР] {pair}: WR {wr:.1f}%, payout {pay:.0f}%, EV {ev:+.3f} — принята")
 
         signal, price, reason = await full_analysis(client, pair, force_refresh=force_refresh)
         wr = get_pair_winrate(pair) or 0.0
@@ -638,9 +717,8 @@ async def scan_single_candidate(client, pair: str, force_refresh: bool = False) 
             "wr": wr
         }
     except Exception as e:
-        logger.warning(f"scan_single_candidate({pair}) ERROR: {type(e).__name__}: {e}")
+        logger.debug(f"scan_single_candidate({pair}) error: {e}")
         return {"pair": pair, "signal": None, "price": None, "payout": None, "reason": "ERROR", "wr": 0.0}
-
 
 async def find_best_signal_sequential(
     client,
