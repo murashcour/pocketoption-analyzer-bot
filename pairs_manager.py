@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 from candles import parse_candle_timestamp
 from config_manager import BASE_DIR, CFG, logger
 from strategy_sr_cci import backtest_sr_cci
+_PAYOUT_CACHE = {}  # [fix] кэш payout (check_payout)
 
 try:
     from strategy_flip_core import backtest_flip_core
