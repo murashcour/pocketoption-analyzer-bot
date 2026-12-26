@@ -279,7 +279,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
         return res
 
     try:
-        tail = tail_lines(log_path, max_bytes=300_000, max_lines=max_lines)
+        tail = tail_lines(log_path, max_bytes=1_000_000, max_lines=max_lines)
     except Exception:
         return res
 
@@ -387,7 +387,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
             m_step_inline = re.search(r"Шаг\s+(\d+)", line)
             if m_step_inline:
                 last_series_step = int(m_step_inline.group(1))
-            m_pnl_inline = re.search(r"Серия\s+PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
+            m_pnl_inline = re.search(r"(?:Серия\s+)?PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
             if m_pnl_inline:
                 s1, s2, num = m_pnl_inline.groups()
                 sign = -1 if (s1 == '-' or s2 == '-') else 1
@@ -456,7 +456,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
             if m_step:
                 res["series_trades"] = int(m_step.group(1))
 
-            m_pnl = re.search(r"Серия\s+PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
+            m_pnl = re.search(r"(?:Серия\s+)?PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
             if m_pnl:
                 s1, s2, num = m_pnl.groups()
                 sign = -1 if (s1 == '-' or s2 == '-') else 1
@@ -479,9 +479,9 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
                     sign = -1 if (s1 == '-' or s2 == '-') else 1
                     res["series_pnl"] = -abs(sign * float(num))
     else:
-        # Если в логе еще нет строки "Серия #", значит сессия только запущена
-        res["series_num"] = 1
-        res["series_status"] = "WAITING"
+        # В логе нет актуальной строки "Серия #" (вытеснена логами или сессия только запущена)
+        res["series_num"] = None
+        res["series_status"] = None
         res["series_pnl"] = 0.0
         res["series_trades"] = 1
 
@@ -560,7 +560,7 @@ def get_combined_hud_data() -> Dict[str, Any]:
         state_badge = "🟢 В РАБОТЕ"
 
     # Парсинг телеметрии из лога
-    telemetry = parse_log_telemetry(BOT_LOG_FILE, max_lines=1500)
+    telemetry = parse_log_telemetry(BOT_LOG_FILE, max_lines=5000)
     log_balance = telemetry.get("balance")
     reported_balance = hud.get("balance", 0.0)
     active_balance = log_balance if log_balance is not None else reported_balance
@@ -571,18 +571,31 @@ def get_combined_hud_data() -> Dict[str, Any]:
 
     hud_age_sec = int(time.time() - HUD_FILE.stat().st_mtime) if HUD_FILE.exists() else 999999
 
-    # Задача 3: Статус серии строго по ПОСЛЕДНЕЙ строке "Серия #N" из лога (не из кэша / hud.json)
+    # Задача 3: Статус серии (приоритет актуального состояния из hud.json с валидацией по логу)
+    hud_series_num = int(hud.get("current_series") or (hud.get("total_series", 0) + 1))
     s_num_log = telemetry.get("series_num")
-    if s_num_log and s_num_log > 0:
+    if s_num_log and s_num_log >= hud_series_num:
         series_num = s_num_log
         series_status = telemetry.get("series_status", "OPEN")
         series_pnl = telemetry.get("series_pnl", 0.0)
+        if series_pnl == 0.0 and hud.get("adaptive_series_pnl"):
+            series_pnl = float(hud.get("adaptive_series_pnl"))
         series_trades = telemetry.get("series_trades", 1)
     else:
-        series_num = 1
-        series_status = "WAITING"
-        series_pnl = 0.0
-        series_trades = 1
+        series_num = hud_series_num
+        is_active = (
+            hud.get("adaptive_series_trades", 0) > 0
+            or hud.get("adaptive_step", 1) > 1
+            or hud.get("adaptive_series_pnl", 0.0) != 0.0
+        )
+        if is_active:
+            series_status = "OPEN"
+            series_pnl = float(hud.get("adaptive_series_pnl", 0.0))
+            series_trades = int(hud.get("adaptive_step", 1))
+        else:
+            series_status = telemetry.get("series_status", "WAITING") if (s_num_log == hud_series_num) else "WAITING"
+            series_pnl = float(hud.get("adaptive_series_pnl", 0.0))
+            series_trades = int(hud.get("adaptive_series_trades", 0) or 1)
 
     # Задача 1: Расчет параметров карточки "Просадка и автостоп"
     ref_bal = float(hud.get("ref_balance") or start_balance or cfg.get("trading", {}).get("initial_balance", 80.0))
@@ -1035,9 +1048,10 @@ async def handle_manual_start(request: web.Request) -> web.Response:
     else:
         arg_str = "--auto"
 
-    # Сбрасываем старую screen-сессию manual
-    subprocess.run(["screen", "-X", "-S", "manual", "quit"], capture_output=True)
-    subprocess.run(["screen", "-wipe"], capture_output=True)
+    # Сбрасываем старую screen-сессию manual (если screen установлен)
+    if shutil.which("screen"):
+        subprocess.run(["screen", "-X", "-S", "manual", "quit"], capture_output=True)
+        subprocess.run(["screen", "-wipe"], capture_output=True)
     await asyncio.sleep(0.3)
 
     if MANUAL_SCREEN_LOG.exists():
