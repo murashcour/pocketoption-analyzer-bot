@@ -39,6 +39,12 @@ High-precision algorithmic trading and market analysis engine for the **PocketOp
 - Integrated economic calendar filter (Investing.com / ForexFactory).
 - Operating hours scheduler (6–23 MSK) and automatic asset rotation.
 
+### 5. Dynamic EV Filter & Intelligent Pair Pool (`pairs_manager.py`)
+- **Mathematical Expected Value**: $EV = (WR/100) \times (payout/100) - (1 - WR/100)$. Pairs require $EV \ge 0.05$.
+- **3-Tier Fallback Mechanism**: If fewer than 2 pairs meet $EV \ge 0.05$, the pool automatically expands up to 6 top EV assets with strict $WR \ge 50\%$ and $total \ge 5$.
+- **Incremental Rolling 48h History Updater (`download_history.py`)**: Background candle fetching every 15 minutes maintaining fresh backtests without halting trading.
+- **Web Monitoring Panel (`web_panel.py`)**: Web UI (port 8080) with real-time balance, series progression, drawdown protection counters, and streaming logs.
+
 ---
 
 ## 🛠️ Project Structure

@@ -92,6 +92,16 @@ Features a gentle geometric progression (x1.3 multiplier starting at $1.00) sust
 | `payout_recheck_sec` | `600` | Broker payout rates update interval (10 min) |
 | `skip_before_change_plus` | `1` | Empty scans after win before switching pair |
 | `skip_before_change_minus` | `1` | Empty scans after loss before switching pair |
+| `pair_stats_enabled` | `true` | Enable 48h backtest pair filtering |
+| `pair_stats_min_winrate` | `50.0` | Minimum historical winrate (%) |
+| `min_ev` | `0.05` | Expected Value threshold: $EV = (WR/100) \times (payout/100) - (1 - WR/100) \ge 0.05$ |
+| `min_total_trades` | `5` | Minimum backtest sample trades required |
+| `min_pool_size` | `2` | Minimum approved pairs before fallback triggers |
+| `target_pool_size` | `6` | Target size of active scanning pool |
+| `min_ev_live` | `-0.10` | Live on-the-fly EV guard against collapsed broker payouts |
+| `history_update_interval_sec` | `900` | Background history incremental fetch interval (15 min) |
+| `history_window_hours` | `48.0` | Historical analysis rolling window (48 hours) |
+| `history_update_count` | `50` | Number of candles to fetch incrementally per pair |
 
 ---
 
