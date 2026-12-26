@@ -93,11 +93,23 @@ def parse_payout(raw) -> Optional[float]:
 
 
 async def check_payout(client, asset: str) -> Optional[float]:
-    """RU: Запрос актуального payout через API. / EN: Request live payout percentage via broker API."""
+    """RU: Запрос актуального payout через API с кэшированием на 300 сек (5 мин)."""
+    global _PAYOUT_CACHE
+    now = time.time()
+    if asset in _PAYOUT_CACHE:
+        ts, val = _PAYOUT_CACHE[asset]
+        if (now - ts) < 300.0 and val is not None:
+            return val
+
     try:
         raw = await client.payout(asset)
-        return parse_payout(raw)
+        val = parse_payout(raw)
+        if val is not None:
+            _PAYOUT_CACHE[asset] = (now, val)
+        return val
     except Exception:
+        if asset in _PAYOUT_CACHE:
+            return _PAYOUT_CACHE[asset][1]
         return None
 
 
@@ -540,7 +552,7 @@ def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None, pay
             continue
 
         payout = payout_dict.get(p)
-        if payout is None and p in _PAYOUT_CACHE:
+        if payout is None and "_PAYOUT_CACHE" in globals() and p in _PAYOUT_CACHE:
             payout = _PAYOUT_CACHE[p][1]
 
         if payout is not None:
@@ -569,17 +581,20 @@ def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None, pay
         for p in pairs:
             if p in all_stats:
                 wr = all_stats[p]
-                pay = payout_dict.get(p, _PAYOUT_CACHE.get(p, (0, 80.0))[1])
+                default_pay = 80.0
+                if "_PAYOUT_CACHE" in globals() and p in _PAYOUT_CACHE:
+                    default_pay = _PAYOUT_CACHE[p][1]
+                pay = payout_dict.get(p, default_pay)
                 ev = calc_ev(wr, pay)
                 candidates.append((p, ev, wr))
 
         candidates.sort(key=lambda x: (x[1], x[2]), reverse=True)
         if candidates:
-            fallback = [p for p, ev, wr in candidates[:max(4, min(10, len(pairs)))]]
+            fallback = [p for p, ev, wr in candidates[:max(2, min(10, len(pairs)))]]
             top_info = ", ".join([f"{p} (WR: {all_stats[p]:.1f}%, EV: {calc_ev(all_stats[p], payout_dict.get(p, 80.0)):+.2f})" for p in fallback])
             logger.info(f"🔄 Fallback (топ EV): {top_info}")
             return fallback
-        return pairs
+        return pairs[:max(2, min(10, len(pairs)))]
 
     return filtered
 

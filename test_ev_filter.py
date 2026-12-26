@@ -58,8 +58,7 @@ class TestEVFilter(unittest.IsolatedAsyncioTestCase):
             "LOW_TRADES": {"winrate": 80.0, "total": 3},  # < 5 сделок
         }
 
-        with patch("pairs_manager.get_pair_stat_details", side_effect=lambda p: mock_details.get(p, {})), \
-             patch("pairs_manager._get_all_cached_stats", return_value={"GOOD_HIGH_EV_1": 60.0, "GOOD_HIGH_EV_2": 65.0, "LOW_PAYOUT_BAD": 52.0, "LOW_TRADES": 80.0}):
+        with patch("pairs_manager.get_pair_stat_details", side_effect=lambda p: mock_details.get(p, {})),              patch("pairs_manager._get_all_cached_stats", return_value={"GOOD_HIGH_EV_1": 60.0, "GOOD_HIGH_EV_2": 65.0, "LOW_PAYOUT_BAD": 52.0, "LOW_TRADES": 80.0}):
 
             filtered = _filter_pairs_by_stats(pairs, min_winrate=50.0, payouts=payouts)
             self.assertIn("GOOD_HIGH_EV_1", filtered)
@@ -67,15 +66,26 @@ class TestEVFilter(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("LOW_PAYOUT_BAD", filtered)
             self.assertNotIn("LOW_TRADES", filtered)
 
+    def test_filter_pairs_fallback_when_zero_pass(self):
+        """Проверка fallback: если 0 пар прошли EV-порог, fallback гарантирует возврат лучших пар."""
+        pairs = ["PAIR_A", "PAIR_B"]
+        payouts = {"PAIR_A": 20.0, "PAIR_B": 25.0}
+
+        mock_details = {
+            "PAIR_A": {"winrate": 52.0, "total": 10},
+            "PAIR_B": {"winrate": 51.0, "total": 10},
+        }
+
+        with patch("pairs_manager.get_pair_stat_details", side_effect=lambda p: mock_details.get(p, {})),              patch("pairs_manager._get_all_cached_stats", return_value={"PAIR_A": 52.0, "PAIR_B": 51.0}):
+
+            filtered = _filter_pairs_by_stats(pairs, min_winrate=50.0, payouts=payouts)
+            self.assertGreaterEqual(len(filtered), 1)
+
     async def test_scan_single_candidate_ev_guard_on_the_fly(self):
         """Проверка: scan_single_candidate на лету отклоняет пару с reason='LOW_EV' при низком payout."""
         mock_client = MagicMock()
 
-        # Имитируем, что для пары EURUSD_otc payout просел до 20%
-        with patch("pairs_manager.check_payout", AsyncMock(return_value=20.0)), \
-             patch("pairs_manager.get_payout_range", return_value=(20.0, 95.0)), \
-             patch("pairs_manager.get_pair_stat_details", return_value={"winrate": 52.0, "total": 25}), \
-             patch("pairs_manager.get_pair_winrate", return_value=52.0):
+        with patch("pairs_manager.check_payout", AsyncMock(return_value=20.0)),              patch("pairs_manager.get_payout_range", return_value=(20.0, 95.0)),              patch("pairs_manager.get_pair_stat_details", return_value={"winrate": 52.0, "total": 25}),              patch("pairs_manager.get_pair_winrate", return_value=52.0):
 
             res = await scan_single_candidate(mock_client, "EURUSD_otc")
             self.assertEqual(res["reason"], "LOW_EV")
@@ -85,11 +95,7 @@ class TestEVFilter(unittest.IsolatedAsyncioTestCase):
         """Проверка: scan_single_candidate пропускает пару с хорошим EV >= 0.05."""
         mock_client = MagicMock()
 
-        with patch("pairs_manager.check_payout", AsyncMock(return_value=85.0)), \
-             patch("pairs_manager.get_payout_range", return_value=(20.0, 95.0)), \
-             patch("pairs_manager.get_pair_stat_details", return_value={"winrate": 60.0, "total": 25}), \
-             patch("pairs_manager.get_pair_winrate", return_value=60.0), \
-             patch("strategy_orchestrator.full_analysis", AsyncMock(return_value=("CALL", 1.2345, "OK"))):
+        with patch("pairs_manager.check_payout", AsyncMock(return_value=85.0)),              patch("pairs_manager.get_payout_range", return_value=(20.0, 95.0)),              patch("pairs_manager.get_pair_stat_details", return_value={"winrate": 60.0, "total": 25}),              patch("pairs_manager.get_pair_winrate", return_value=60.0),              patch("strategy_orchestrator.full_analysis", AsyncMock(return_value=("CALL", 1.2345, "OK"))):
 
             res = await scan_single_candidate(mock_client, "EURUSD_otc")
             self.assertEqual(res["signal"], "CALL")
