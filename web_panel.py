@@ -135,25 +135,16 @@ def strip_ansi(raw_text: str) -> str:
 # EN: Process inspection and management utilities.
 # =====================================================================
 def get_process_pid(process_pattern: str) -> Optional[int]:
-    """RU: PID по /proc (без subprocess — быстро, не блокирует event loop)."""
+    """RU: Возвращает PID процесса по шаблону или None."""
     try:
+        res = subprocess.run(["pgrep", "-f", process_pattern],
+                             capture_output=True, text=True, timeout=3)
+        pids = [int(p) for p in res.stdout.strip().split() if p.isdigit()]
         my_pid = os.getpid()
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            pid = int(name)
-            if pid == my_pid:
-                continue
-            try:
-                with open(f"/proc/{pid}/cmdline", "rb") as f:
-                    cmd = f.read().decode("utf-8", errors="ignore").replace("\x00", " ")
-                if process_pattern in cmd:
-                    return pid
-            except Exception:
-                continue
+        filtered = [p for p in pids if p != my_pid]
+        return filtered[0] if filtered else None
     except Exception:
-        pass
-    return None
+        return None
 
 
 def is_bot_running() -> bool:
@@ -164,27 +155,16 @@ def is_manual_running() -> bool:
     return get_process_pid("analyzer_manual.py") is not None
 
 
-def tail_lines(path: Path, max_bytes: int = 300_000, max_lines: int = 1500) -> List[str]:
-    """RU: Читает последние max_lines строк из файла через бинарный seek (только хвост max_bytes)."""
+def read_file_tail(path: Path, max_lines: int = 100) -> List[str]:
+    """RU: Чтение последних N строк файла."""
     if not path.exists():
         return []
     try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - max_bytes), os.SEEK_SET)
-            if size > max_bytes:
-                f.readline()
-            data = f.read().decode("utf-8", errors="ignore")
-        return data.splitlines()[-max_lines:]
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+        return lines[-max_lines:]
     except Exception:
         return []
-
-
-def read_file_tail(path: Path, max_lines: int = 100) -> List[str]:
-    """RU: Чтение последних N строк файла через seek (быстро для больших логов)."""
-    return tail_lines(path, max_bytes=300_000, max_lines=max_lines)
-
 
 
 def save_json_safe(path: Path, data: dict) -> bool:
@@ -201,29 +181,6 @@ def save_json_safe(path: Path, data: dict) -> bool:
             return True
         except Exception:
             return False
-
-
-
-def send_to_bot(stdin_text: str) -> bool:
-    try:
-        subprocess.run(["screen", "-S", "bot", "-p", "0", "-X", "stuff", stdin_text], capture_output=True, timeout=5)
-        return True
-    except Exception as e:
-        print(f"send_to_bot error: {e}")
-        return False
-
-
-def read_screen_log(max_lines: int = 80) -> str:
-    if BOT_SCREEN_LOG.exists():
-        try:
-            with open(BOT_SCREEN_LOG, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
-            if lines:
-                return "".join(lines[-max_lines:])
-        except Exception:
-            pass
-    return ""
-
 
 def load_json_safe(path: Path) -> dict:
     if not path.exists():
@@ -247,23 +204,6 @@ BALANCE_REGEX = re.compile(
 )
 
 
-
-
-def _tail_lines(f, max_bytes: int = 300_000):
-    """RU: Читает последние max_bytes файла и возвращает список строк (быстро для больших логов)."""
-    try:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(max(0, size - max_bytes), os.SEEK_SET)
-        if size > max_bytes:
-            f.readline()
-        data = f.read()
-        if isinstance(data, bytes):
-            data = data.decode("utf-8", errors="ignore")
-        return data.splitlines()
-    except Exception:
-        return []
-
 def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]:
     """RU: Извлечение последней сделки, серии, сигналов и баланса из analyzer_bot.log."""
     res = {
@@ -279,7 +219,9 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
         return res
 
     try:
-        tail = tail_lines(log_path, max_bytes=300_000, max_lines=max_lines)
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+        tail = lines[-max_lines:]
     except Exception:
         return res
 
@@ -387,7 +329,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
             m_step_inline = re.search(r"Шаг\s+(\d+)", line)
             if m_step_inline:
                 last_series_step = int(m_step_inline.group(1))
-            m_pnl_inline = re.search(r"Серия\s+PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
+            m_pnl_inline = re.search(r"(?:Серия\s+)?PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
             if m_pnl_inline:
                 s1, s2, num = m_pnl_inline.groups()
                 sign = -1 if (s1 == '-' or s2 == '-') else 1
@@ -456,7 +398,7 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
             if m_step:
                 res["series_trades"] = int(m_step.group(1))
 
-            m_pnl = re.search(r"Серия\s+PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
+            m_pnl = re.search(r"(?:Серия\s+)?PnL:\s*([+-]?)\s*\$?\s*([+-]?)\s*([0-9.]+)", line)
             if m_pnl:
                 s1, s2, num = m_pnl.groups()
                 sign = -1 if (s1 == '-' or s2 == '-') else 1
@@ -479,9 +421,9 @@ def parse_log_telemetry(log_path: Path, max_lines: int = 1500) -> Dict[str, Any]
                     sign = -1 if (s1 == '-' or s2 == '-') else 1
                     res["series_pnl"] = -abs(sign * float(num))
     else:
-        # Если в логе еще нет строки "Серия #", значит сессия только запущена
-        res["series_num"] = 1
-        res["series_status"] = "WAITING"
+        # В логе нет актуальной строки "Серия #" (вытеснена апдейтером истории или сессия только запущена)
+        res["series_num"] = None
+        res["series_status"] = None
         res["series_pnl"] = 0.0
         res["series_trades"] = 1
 
@@ -559,8 +501,8 @@ def get_combined_hud_data() -> Dict[str, Any]:
         state_str = "WORKING"
         state_badge = "🟢 В РАБОТЕ"
 
-    # Парсинг телеметрии из лога
-    telemetry = parse_log_telemetry(BOT_LOG_FILE, max_lines=1500)
+    # Парсинг телеметрии из лога (глубина 5000 строк для устойчивости к апдейтеру истории)
+    telemetry = parse_log_telemetry(BOT_LOG_FILE, max_lines=5000)
     log_balance = telemetry.get("balance")
     reported_balance = hud.get("balance", 0.0)
     active_balance = log_balance if log_balance is not None else reported_balance
@@ -571,18 +513,31 @@ def get_combined_hud_data() -> Dict[str, Any]:
 
     hud_age_sec = int(time.time() - HUD_FILE.stat().st_mtime) if HUD_FILE.exists() else 999999
 
-    # Задача 3: Статус серии строго по ПОСЛЕДНЕЙ строке "Серия #N" из лога (не из кэша / hud.json)
+    # Задача 3: Статус серии (приоритет актуальных данных состояния из hud.json с валидацией по логу)
+    hud_series_num = int(hud.get("current_series") or (hud.get("total_series", 0) + 1))
     s_num_log = telemetry.get("series_num")
-    if s_num_log and s_num_log > 0:
+    if s_num_log and s_num_log >= hud_series_num:
         series_num = s_num_log
         series_status = telemetry.get("series_status", "OPEN")
         series_pnl = telemetry.get("series_pnl", 0.0)
+        if series_pnl == 0.0 and hud.get("adaptive_series_pnl"):
+            series_pnl = float(hud.get("adaptive_series_pnl"))
         series_trades = telemetry.get("series_trades", 1)
     else:
-        series_num = 1
-        series_status = "WAITING"
-        series_pnl = 0.0
-        series_trades = 1
+        series_num = hud_series_num
+        is_active = (
+            hud.get("adaptive_series_trades", 0) > 0
+            or hud.get("adaptive_step", 1) > 1
+            or hud.get("adaptive_series_pnl", 0.0) != 0.0
+        )
+        if is_active:
+            series_status = "OPEN"
+            series_pnl = float(hud.get("adaptive_series_pnl", 0.0))
+            series_trades = int(hud.get("adaptive_step", 1))
+        else:
+            series_status = telemetry.get("series_status", "WAITING") if (s_num_log == hud_series_num) else "WAITING"
+            series_pnl = float(hud.get("adaptive_series_pnl", 0.0))
+            series_trades = int(hud.get("adaptive_series_trades", 0) or 1)
 
     # Задача 1: Расчет параметров карточки "Просадка и автостоп"
     ref_bal = float(hud.get("ref_balance") or start_balance or cfg.get("trading", {}).get("initial_balance", 80.0))
@@ -953,10 +908,23 @@ async def handle_manual_action(request: web.Request) -> web.Response:
 
     try:
         MANUAL_ACTION_FILE.write_text(canonical, encoding="utf-8")
+        if shutil.which("screen"):
+            try:
+                subprocess.run(
+                    ["screen", "-S", "manual", "-p", "0", "-X", "stuff", f"{canonical}\n"],
+                    capture_output=True, timeout=2
+                )
+            except Exception:
+                pass
+
+        manual_hud = load_json_safe(HUD_MANUAL_FILE)
+        is_waiting = bool(manual_hud.get("waiting_outcome", False))
+        extra_note = "" if is_waiting else " (ожидание сигнала сканера)"
+
         return web.json_response({
             "success": True,
             "action": canonical,
-            "message": f"Команда {label} успешно отправлена"
+            "message": f"Команда {label} успешно отправлена{extra_note}"
         })
     except Exception as e:
         return web.json_response({"success": False, "message": f"Ошибка отправки команды: {e}"}, status=500)
@@ -1035,9 +1003,14 @@ async def handle_manual_start(request: web.Request) -> web.Response:
     else:
         arg_str = "--auto"
 
-    # Сбрасываем старую screen-сессию manual
-    subprocess.run(["screen", "-X", "-S", "manual", "quit"], capture_output=True)
-    subprocess.run(["screen", "-wipe"], capture_output=True)
+    # Сбрасываем старую screen-сессию manual (если screen доступен)
+    screen_avail = shutil.which("screen") is not None
+    if screen_avail:
+        try:
+            subprocess.run(["screen", "-X", "-S", "manual", "quit"], capture_output=True)
+            subprocess.run(["screen", "-wipe"], capture_output=True)
+        except Exception:
+            pass
     await asyncio.sleep(0.3)
 
     if MANUAL_SCREEN_LOG.exists():
@@ -1046,7 +1019,6 @@ async def handle_manual_start(request: web.Request) -> web.Response:
         except Exception:
             pass
 
-    screen_avail = shutil.which("screen") is not None
     if screen_avail:
         screen_cmd = (
             f"screen -dmS manual -L -Logfile {MANUAL_SCREEN_LOG} "
@@ -1478,7 +1450,6 @@ INDEX_HTML = """<!DOCTYPE html>
   <button class="tab-btn" onclick="switchTab('logs')">📜 Логи бота (Live)</button>
   <button class="tab-btn" onclick="switchTab('settings')">⚙️ Настройки (config.json)</button>
   <button class="tab-btn" onclick="switchTab('manual')">🎯 Ручной режим (Manual)</button>
-  <button class="tab-btn" onclick="switchTab('botmenu')">🎮 Меню бота</button>
 </nav>
 
 <!-- Компактный плавающий баннер активного сигнала Pocket Option -->
@@ -1879,40 +1850,6 @@ INDEX_HTML = """<!DOCTYPE html>
       <div id="manual-logs-viewer" class="log-container" style="height: 400px;">Логи ручного анализатора отсутствуют.</div>
     </div>
   </div>
-<div id="tab-botmenu" class="tab-content">
-    <div class="card" style="margin-bottom:16px;">
-      <div class="card-title">🎮 Интерактивное меню бота (stdin → analyzer_bot.py)</div>
-      <p style="color: var(--text-dim); font-size: 13px; margin-bottom: 12px;">
-        Кнопки эмулируют ввод в терминал бота. Если меню видно внизу — жмите Enter для старта.
-      </p>
-      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
-        <button class="btn" onclick="botSend('1\\n')">[1] Стратегии</button>
-        <button class="btn" onclick="botSend('2\\n')">[2] Мартингейл</button>
-        <button class="btn" onclick="botSend('3\\n')">[3] Риск-менеджмент</button>
-        <button class="btn" onclick="botSend('4\\n')">[4] Время</button>
-        <button class="btn" onclick="botSend('5\\n')">[5] Пары</button>
-        <button class="btn" onclick="botSend('6\\n')">[6] Новости</button>
-        <button class="btn" onclick="botSend('7\\n')">[7] FlipCore</button>
-      </div>
-      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
-        <button class="btn btn-green" onclick="botSend('\\n')">[Enter] ЗАПУСК ТОРГОВЛИ</button>
-        <button class="btn btn-blue" onclick="botSend('r\\n')">[r] Сброс</button>
-        <button class="btn btn-red" onclick="botSend('q\\n')">[q] Выход</button>
-      </div>
-      <div style="display:flex; gap:8px;">
-        <input id="bot-custom-input" type="text" class="form-control" placeholder="Произвольная команда (например '1')" style="flex:1;">
-        <button class="btn btn-blue" onclick="botSendCustom()">📤 Отправить</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>Вывод бота (screen log)</span>
-        <button class="btn" onclick="fetchBotScreen()">🔄 Обновить</button>
-      </div>
-      <div id="bot-screen-viewer" class="log-container" style="height:500px;">Загрузка...</div>
-    </div>
-  </div>
 </main>
 
 <div id="toast"></div>
@@ -1940,7 +1877,6 @@ INDEX_HTML = """<!DOCTYPE html>
     if (tab === 'logs') fetchBotLogs();
     if (tab === 'settings') loadConfig();
     if (tab === 'manual') { fetchManualStatus(); fetchManualLogs(); }
-    if (tab === 'botmenu') fetchBotScreen();
   }
 
   function toggleAutoScroll() {
@@ -2471,7 +2407,7 @@ INDEX_HTML = """<!DOCTYPE html>
             }
           }
         } else {
-          indicator.innerText = 'Готов к вводу';
+          indicator.innerText = d.running ? '🔍 Сканирование пар (сигнал не активен)' : 'Готов к вводу';
           indicator.className = 'status-badge';
           banner.style.display = 'none';
           if (fixedBanner) {
@@ -2485,6 +2421,18 @@ INDEX_HTML = """<!DOCTYPE html>
   }
 
   async function sendManualAction(action) {
+    const fixedBanner = document.getElementById('fixed-signal-banner');
+    const dealBanner = document.getElementById('manual-deal-banner');
+    const indicator = document.getElementById('manual-deal-indicator');
+
+    if (action === '+' || action === '-' || action === '0') {
+      if (indicator) {
+        indicator.innerText = 'Запись результата...';
+        indicator.className = 'status-badge text-yellow';
+      }
+      if (fixedBanner) fixedBanner.style.opacity = '0.35';
+    }
+
     try {
       const res = await fetch('/api/manual/action', {
         method: 'POST',
@@ -2494,13 +2442,22 @@ INDEX_HTML = """<!DOCTYPE html>
       const d = await res.json();
       if (d.success) {
         showToast(d.message || `Команда '${action}' отправлена`);
+        if (action === '+' || action === '-' || action === '0') {
+          if (fixedBanner) fixedBanner.style.display = 'none';
+          if (dealBanner) dealBanner.style.display = 'none';
+        }
+        setTimeout(fetchManualStatus, 80);
+        setTimeout(fetchManualLogs, 120);
+        setTimeout(fetchManualStatus, 350);
         setTimeout(fetchManualLogs, 400);
-        setTimeout(fetchManualStatus, 400);
+        setTimeout(fetchManualStatus, 900);
       } else {
         showToast(d.message || 'Ошибка отправки', true);
+        if (fixedBanner) fixedBanner.style.opacity = '1';
       }
     } catch (e) {
       showToast('Ошибка сети при отправке команды: ' + e, true);
+      if (fixedBanner) fixedBanner.style.opacity = '1';
     }
   }
 
@@ -2550,44 +2507,12 @@ INDEX_HTML = """<!DOCTYPE html>
     }
   }
 
-  
-  async function botSend(text) {
-    try {
-      const res = await fetch('/api/bot/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text }) });
-      const d = await res.json();
-      if (d.success) {
-        showToast('Отправлено: ' + text.replace('\\n', '⏎'));
-        setTimeout(fetchBotScreen, 500);
-      } else {
-        showToast('Ошибка: ' + (d.error || 'unknown'), true);
-      }
-    } catch(e) { showToast('Ошибка: ' + e, true); }
-  }
-
-  async function botSendCustom() {
-    const inp = document.getElementById('bot-custom-input');
-    if (!inp.value) return;
-    await botSend(inp.value + '\\n');
-    inp.value = '';
-  }
-
-  async function fetchBotScreen() {
-    try {
-      const res = await fetch('/api/bot/screen');
-      const d = await res.json();
-      const el = document.getElementById('bot-screen-viewer');
-      if (el) { el.innerHTML = d.html || 'Нет вывода.'; el.scrollTop = el.scrollHeight; }
-    } catch(e) { console.warn('fetchBotScreen:', e); }
-  }
-
-
   // Periodic Auto-refresh loop
   setInterval(() => {
     fetchHUD();
     fetchManualStatus();
     if (activeTab === 'hud' || activeTab === 'logs') fetchBotLogs();
     if (activeTab === 'manual') fetchManualLogs();
-    if (activeTab === 'botmenu') fetchBotScreen();
   }, 1500);
 
   // Initial load
@@ -2598,25 +2523,6 @@ INDEX_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
-
-
-
-
-async def handle_api_bot_screen(request: web.Request) -> web.Response:
-    text = read_screen_log(80)
-    return web.json_response({"text": text, "html": ansi_to_html(text)})
-
-
-async def handle_api_bot_send(request: web.Request) -> web.Response:
-    try:
-        data = await request.json()
-    except Exception:
-        return web.json_response({"error": "invalid json"}, status=400)
-    text_in = str(data.get("text", ""))
-    if not text_in:
-        return web.json_response({"error": "empty text"}, status=400)
-    ok = send_to_bot(text_in)
-    return web.json_response({"success": ok, "sent": text_in})
 
 
 async def handle_index(request: web.Request) -> web.Response:
@@ -2640,8 +2546,6 @@ def make_app() -> web.Application:
     app.router.add_post("/api/config", handle_api_config_post)
     # Bot lifecycle control
     app.router.add_post("/api/bot/{action}", handle_bot_control)
-    app.router.add_get("/api/bot/screen", handle_api_bot_screen)
-    app.router.add_post("/api/bot/send", handle_api_bot_send)
     # Manual analyzer control
     app.router.add_get("/api/manual/status", handle_manual_status)
     app.router.add_post("/api/manual/start", handle_manual_start)
