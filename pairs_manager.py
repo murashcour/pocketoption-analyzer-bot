@@ -191,7 +191,7 @@ def _resolve_stats_file(strategy_mode: Optional[str] = None) -> str:
 
 def _get_all_cached_stats(filename: Optional[str] = None) -> dict:
     """RU: Быстрое чтение парсера статистики из памяти RAM с авто-обновлением по mtime файла."""
-    global _STATS_CACHE, _STATS_CACHE_MTIME, _STATS_CACHE_FILE
+    global _STATS_CACHE, _STATS_CACHE_MTIME, _STATS_CACHE_FILE, _STATS_DETAILS_CACHE
     target_file = filename or _resolve_stats_file()
     p = os.path.join(BASE_DIR, target_file)
 
