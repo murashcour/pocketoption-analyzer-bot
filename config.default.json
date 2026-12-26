@@ -206,5 +206,9 @@
   "adaptive_expiration_max": 120,
   "pause_after_consecutive_losses": 4,
   "pause_duration_minutes": 30,
-  "reset_bet_after_losses": 6
+  "reset_bet_after_losses": 6,
+  "history_updater_enabled": true,
+  "history_update_interval_min": 15,
+  "history_update_count": 50,
+  "history_update_pairs_limit": "state"
 }

@@ -140,7 +140,7 @@ async def _fetch_candles_raw(client, asset: str, period: int, count: int) -> Lis
     # 1. Попытка через client.candles_many (BinaryOptionsToolsV2 >= 0.2.18, без stream ceiling)
     if hasattr(client, "candles_many"):
         try:
-            feed = await client.candles_many([asset], period, count=count)
+            feed = await asyncio.wait_for(client.candles_many([asset], period, count=count), timeout=20.0)
             if isinstance(feed, dict) and asset in feed:
                 res = feed[asset]
                 if isinstance(res, (list, tuple)) and len(res) > 0:
@@ -166,7 +166,7 @@ async def _fetch_candles_raw(client, asset: str, period: int, count: int) -> Lis
     # 3. Fallback: классический get_candles
     try:
         if hasattr(client, "get_candles"):
-            result = await client.get_candles(asset, period, count)
+            result = await asyncio.wait_for(client.get_candles(asset, period, count), timeout=20.0)
             if isinstance(result, (list, tuple)) and len(result) > 0:
                 return list(result)
     except Exception as e:

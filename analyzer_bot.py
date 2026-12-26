@@ -382,6 +382,9 @@ class Trader:
         self.pause_after_losses_sec = CFG.get("pause_after_losses_sec", 1800)
         self.double_mode_active = False
         self.double_pnl_start = 0.0
+        self._history_updater_enabled = CFG.get("history_updater_enabled", True)
+        self._history_update_interval_sec = CFG.get("history_update_interval_min", 15) * 60
+        self._history_updater_task: Optional[asyncio.Task] = None
         self._last_limit_warn_trade = None
         self._last_time_warn_trade = None
 
@@ -412,6 +415,79 @@ class Trader:
                 logger.error(f"PATCH_017: hud_updater ERROR: {e}")
             await asyncio.sleep(10)
         logger.info("PATCH_017: _hud_updater остановлен")
+
+    async def _history_updater_loop(self, client):
+        """RU: Фоновый сбор и инкрементальное обновление 1m истории свечей (каждые 10-15 мин)."""
+        if not self._history_updater_enabled:
+            logger.info("🕒 Фоновый апдейтер истории свечей выключен в конфигурации")
+            return
+
+        interval_min = max(1, self._history_update_interval_sec // 60)
+        logger.info(f"🕒 Фоновый апдейтер истории запущен (интервал: {interval_min} мин)")
+
+        while not self.stopper.requested():
+            try:
+                # Ожидание следующего интервала короткими шагами (по 5с) с проверкой флага остановки
+                wait_deadline = time.time() + self._history_update_interval_sec
+                while time.time() < wait_deadline:
+                    if self.stopper.requested():
+                        return
+                    await asyncio.sleep(5)
+
+                if self.stopper.requested():
+                    return
+
+                # Приостанавливаем торговлю на время инкрементального сбора истории
+                Path("pause.flag").touch()
+                logger.info("📥 [History Updater] Пауза торговли (pause.flag) на время обновления истории...")
+                await asyncio.sleep(2)  # дать текущей операции/серии завершиться
+
+                try:
+                    pairs_limit_mode = CFG.get("history_update_pairs_limit", "state")
+                    pairs_to_update = None
+                    if pairs_limit_mode == "state" and self.state and self.state.pairs:
+                        pairs_to_update = list(self.state.pairs)
+
+                    count = int(CFG.get("history_update_count", 50))
+                    window_hours = float(CFG.get("history_window_hours", 48.0))
+
+                    from download_history import run_history_update
+                    res = await run_history_update(
+                        pairs=pairs_to_update,
+                        count=count,
+                        window_hours=window_hours,
+                        client=client,
+                        stopper=self.stopper,
+                        pause_between_pairs_sec=1.5,
+                        max_runtime_sec=300.0,
+                    )
+                    logger.info(
+                        f"✅ [History Updater] Обновление истории завершено: "
+                        f"+{res.get('added', 0)} свечей, {res.get('updated_pairs', 0)} пар обновлено"
+                    )
+
+                    # Обновляем список пар в состоянии трейдера по свежему WR
+                    if CFG.get("pair_stats_enabled", True):
+                        try:
+                            from pairs_manager import load_currency_pairs
+                            new_pairs = await load_currency_pairs(client)
+                            if new_pairs and self.state:
+                                self.state.update_pairs(new_pairs)
+                                logger.info(f"🔄 [History Updater] Пул пар обновлён по свежему WR ({len(new_pairs)} пар)")
+                        except Exception as ex_pairs:
+                            logger.debug(f"History updater load_currency_pairs: {ex_pairs}")
+
+                except Exception as ex_up:
+                    logger.error(f"❌ [History Updater] Ошибка при обновлении истории: {ex_up}")
+                finally:
+                    Path("pause.flag").unlink(missing_ok=True)
+                    logger.info("▶ [History Updater] pause.flag снят, торговля возобновлена")
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"❌ Ошибка в _history_updater_loop: {e}")
+                await asyncio.sleep(30)
 
     async def _check_drawdown(self, client, balance: Optional[float] = None) -> bool:
         """
@@ -616,6 +692,7 @@ class Trader:
         logger.info(f"⏱ Статистика: start_timestamp={self.state.start_timestamp:.0f}, счётчики сброшены")
 
         _hud_task = asyncio.create_task(self._hud_updater(client))
+        self._history_updater_task = asyncio.create_task(self._history_updater_loop(client))
 
         if self.manual_mode:
             logger.info(f"🎮 РУЧНОЙ РЕЖИМ: {self.manual_mode}")
@@ -638,7 +715,7 @@ class Trader:
         while True:
             # RU: Проверка флага внешней паузы / EN: Check external pause flag
             if os.path.exists(PAUSE_FLAG):
-                _ps = CFG.get('pause_check_interval_sec', 60)
+                _ps = min(int(CFG.get('pause_check_interval_sec', 10)), 10)
                 logger.info(f'⏸ Пауза (pause.flag) — жду {_ps} сек')
                 await asyncio.sleep(_ps)
                 continue
@@ -648,7 +725,7 @@ class Trader:
                 _msk_h = (datetime.now(timezone.utc).hour + 3) % 24
                 _wh = CFG.get('work_hours', [])
                 if _msk_h not in _wh:
-                    _ps = CFG.get('pause_check_interval_sec', 60)
+                    _ps = min(int(CFG.get('pause_check_interval_sec', 10)), 10)
                     logger.info(f'⏸ Вне рабочих часов ({_msk_h}:00 МСК) — жду {_ps} сек')
                     await asyncio.sleep(_ps)
                     continue
@@ -1051,6 +1128,10 @@ class Trader:
                 except Exception as e2:
                     logger.error(f"❌ Соединение потеряно: {e2} — передаю управление внешнему циклу реконнекта")
                     raise ConnectionError(f"WS lost: {e2}")
+
+        if self._history_updater_task and not self._history_updater_task.done():
+            self._history_updater_task.cancel()
+        Path("pause.flag").unlink(missing_ok=True)
 
         if self.state:
             await self.state.update_trade_stats_on_stop(client, self.start_time)

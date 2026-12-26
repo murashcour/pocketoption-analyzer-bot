@@ -40,6 +40,10 @@ CFG = {}
 # EN: Default master configuration dictionary for all bot subsystems.
 # =====================================================================
 DEFAULT_CONFIG = {
+    "history_updater_enabled": True,
+    "history_update_interval_min": 15,
+    "history_update_count": 50,
+    "history_update_pairs_limit": "state",
     "expiration": 60,
     "strategy_mode": "FlipCore",
     "history_window_hours": 48,            # 48ч для бэктеста по истории / 48h history window
