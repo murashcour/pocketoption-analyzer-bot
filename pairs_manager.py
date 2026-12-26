@@ -527,6 +527,8 @@ def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None, pay
     threshold_wr = float(min_winrate) if (min_winrate is not None and float(min_winrate) > 0.0) else cfg_wr
     min_ev = float(CFG.get("min_ev", 0.05))
     min_total = int(CFG.get("min_total_trades", 5))
+    min_pool_size = int(CFG.get("min_pool_size", 2))
+    target_pool_size = int(CFG.get("target_pool_size", 6))
 
     stats_file = _resolve_stats_file()
     all_stats = _get_all_cached_stats(filename=stats_file)
@@ -539,6 +541,7 @@ def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None, pay
 
     accepted = []
     payout_dict = payouts or {}
+    cache = globals().get("_PAYOUT_CACHE", {})
 
     for p in pairs:
         details = get_pair_stat_details(p)
@@ -549,55 +552,91 @@ def _filter_pairs_by_stats(pairs: list, min_winrate: Optional[float] = None, pay
             continue
 
         if total_trades < min_total:
-            logger.info(f"[EV-ФИЛЬТР] {p}: WR {wr:.1f}%, total {total_trades} < {min_total} — пропущена")
             continue
 
         payout = payout_dict.get(p)
-        if payout is None and "_PAYOUT_CACHE" in globals() and p in _PAYOUT_CACHE:
-            payout = _PAYOUT_CACHE[p][1]
+        if payout is None and p in cache:
+            payout = cache[p][1]
 
         if payout is not None:
             ev = calc_ev(wr, payout)
             if ev >= min_ev:
                 logger.info(f"[EV-ФИЛЬТР] {p}: WR {wr:.1f}%, payout {payout:.0f}%, EV {ev:+.3f} — принята")
-                accepted.append((p, ev, wr))
-            else:
-                logger.info(f"[EV-ФИЛЬТР] {p}: WR {wr:.1f}%, payout {payout:.0f}%, EV {ev:+.3f} — пропущена")
+                accepted.append((p, ev, wr, total_trades))
         else:
-            accepted.append((p, 0.0, wr))
+            accepted.append((p, 0.0, wr, total_trades))
 
-    filtered = [p for p, ev, wr in accepted]
+    final_pool = []
+    pool_details = []
 
-    logger.info(
-        f"📊 [ФИЛЬТР ПАР] Загружено {len(all_stats)} пар из {stats_file}. "
-        f"Подходят под WR ≥ {threshold_wr:.1f}%, total ≥ {min_total}, EV ≥ {min_ev:+.2f}: {len(filtered)}/{len(pairs)} пар"
-    )
-
-    # Если после фильтра осталось меньше 2 пар (0 или 1), делаем fallback на топ пар по EV
-    if len(filtered) < 2:
+    if len(accepted) >= min_pool_size:
+        accepted.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        chosen = accepted[:target_pool_size]
+        for p, ev, wr, tot in chosen:
+            final_pool.append(p)
+            pool_details.append(f"{p} ({ev:+.3f})")
+    else:
         logger.warning(
-            f"⚠ [EV-ФИЛЬТР] С порогом EV ≥ {min_ev:+.2f} осталось {len(filtered)} пар — fallback на топ пар по EV"
+            f"⚠ [EV-ФИЛЬТР] С порогом EV ≥ {min_ev:+.2f} прошло {len(accepted)} пар (< min_pool_size={min_pool_size}) — "
+            f"запуск fallback (добор до {target_pool_size} пар)"
         )
-        candidates = []
+
+        accepted_set = set()
+        for p, ev, wr, tot in accepted:
+            final_pool.append(p)
+            pool_details.append(f"{p} ({ev:+.3f})")
+            accepted_set.add(p)
+
+        tier1_strict = []
+        tier2_relaxed = []
+        tier3_all = []
+
         for p in pairs:
-            if p in all_stats:
-                wr = all_stats[p]
-                default_pay = 80.0
-                if "_PAYOUT_CACHE" in globals() and p in _PAYOUT_CACHE:
-                    default_pay = _PAYOUT_CACHE[p][1]
-                pay = payout_dict.get(p, default_pay)
-                ev = calc_ev(wr, pay)
-                candidates.append((p, ev, wr))
+            if p in accepted_set:
+                continue
+            details = get_pair_stat_details(p)
+            wr = details.get("winrate", all_stats.get(p))
+            total_trades = details.get("total", 0)
 
-        candidates.sort(key=lambda x: (x[1], x[2]), reverse=True)
-        if candidates:
-            fallback = [p for p, ev, wr in candidates[:max(2, min(10, len(pairs)))]]
-            top_info = ", ".join([f"{p} (WR: {all_stats[p]:.1f}%, EV: {calc_ev(all_stats[p], payout_dict.get(p, 80.0)):+.2f})" for p in fallback])
-            logger.info(f"🔄 Fallback (топ EV): {top_info}")
-            return fallback
-        return pairs[:max(2, min(10, len(pairs)))]
+            if wr is None:
+                continue
 
-    return filtered
+            default_pay = cache.get(p, (0, 80.0))[1] if p in cache else 80.0
+            pay = payout_dict.get(p, default_pay)
+            ev = calc_ev(wr, pay)
+
+            if wr >= threshold_wr and total_trades >= min_total:
+                tier1_strict.append((p, ev, wr, total_trades))
+            elif wr >= threshold_wr and total_trades >= 1:
+                tier2_relaxed.append((p, ev, wr, total_trades))
+            else:
+                tier3_all.append((p, ev, wr, total_trades))
+
+        tier1_strict.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        tier2_relaxed.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        tier3_all.sort(key=lambda x: (x[1], x[2]), reverse=True)
+
+        added_fallback = 0
+        for cand_list in [tier1_strict, tier2_relaxed, tier3_all]:
+            for p, ev, wr, tot in cand_list:
+                if len(final_pool) >= target_pool_size:
+                    break
+                if p not in accepted_set:
+                    final_pool.append(p)
+                    pool_details.append(f"{p} ({ev:+.3f}, fallback)")
+                    accepted_set.add(p)
+                    added_fallback += 1
+            if len(final_pool) >= target_pool_size:
+                break
+
+        logger.info(
+            f"🔄 [EV-ФИЛЬТР] Fallback: добавлено {added_fallback} пар в пул "
+            f"(из {len(tier1_strict)} кандидатов с WR≥{threshold_wr:.0f}%, total≥{min_total})"
+        )
+
+    pool_str = ", ".join(pool_details) if pool_details else "пуст"
+    logger.info(f"[EV-ФИЛЬТР] Итоговый пул ({len(final_pool)} пар): {pool_str}")
+    return final_pool
 
 # =====================================================================
 # [DeepSeek / Исходный код]
@@ -705,22 +744,19 @@ async def scan_single_candidate(client, pair: str, force_refresh: bool = False) 
             total_trades = details.get("total", 0)
             min_wr = float(CFG.get("pair_stats_min_winrate", 50.0))
             min_total = int(CFG.get("min_total_trades", 5))
-            min_ev = float(CFG.get("min_ev", 0.05))
 
             if wr is not None:
                 if wr < min_wr:
                     return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "LOW_WR", "wr": wr}
 
                 if total_trades < min_total:
-                    logger.info(f"[EV-ФИЛЬТР] {pair}: total {total_trades} < {min_total} — пропущена")
                     return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "LOW_TOTAL", "wr": wr}
 
                 ev = calc_ev(wr, pay)
-                if ev < min_ev:
-                    logger.info(f"[EV-ФИЛЬТР] {pair}: WR {wr:.1f}%, payout {pay:.0f}%, EV {ev:+.3f} — пропущена")
+                min_ev_live = float(CFG.get("min_ev_live", -0.10))
+                if ev < min_ev_live:
+                    logger.info(f"[EV-ФИЛЬТР] {pair}: WR {wr:.1f}%, payout {pay:.0f}%, EV {ev:+.3f} < {min_ev_live} — отсеяна на лету")
                     return {"pair": pair, "signal": None, "price": None, "payout": pay, "reason": "LOW_EV", "wr": wr}
-                else:
-                    logger.info(f"[EV-ФИЛЬТР] {pair}: WR {wr:.1f}%, payout {pay:.0f}%, EV {ev:+.3f} — принята")
 
         signal, price, reason = await full_analysis(client, pair, force_refresh=force_refresh)
         wr = get_pair_winrate(pair) or 0.0

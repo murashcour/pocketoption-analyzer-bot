@@ -346,6 +346,7 @@ def save_hud_to_json(
         "adaptive_bet": getattr(state, "adaptive_bet", 1.0),
         "adaptive_series_pnl": getattr(state, "adaptive_series_pnl", 0.0),
         "adaptive_series_trades": getattr(state, "adaptive_series_trades", 0),
+        "pairs": list(getattr(state, "pairs", [])),
     }
 
     try:
