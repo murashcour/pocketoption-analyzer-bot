@@ -443,6 +443,7 @@ class Trader:
                 await asyncio.sleep(2)  # дать текущей операции/серии завершиться
 
                 try:
+                    # [hist_runtime_cfg_v1] конфигурируемые runtime-параметры апдейтера
                     pairs_limit_mode = CFG.get("history_update_pairs_limit", "state")
                     pairs_to_update = None
                     if pairs_limit_mode == "state" and self.state and self.state.pairs:
@@ -450,6 +451,8 @@ class Trader:
 
                     count = int(CFG.get("history_update_count", 50))
                     window_hours = float(CFG.get("history_window_hours", 48.0))
+                    max_runtime_sec = float(CFG.get("history_update_max_runtime_sec", 300.0))
+                    pause_between = float(CFG.get("history_update_pause_between_pairs_sec", 1.5))
 
                     from download_history import run_history_update
                     res = await run_history_update(
@@ -458,8 +461,8 @@ class Trader:
                         window_hours=window_hours,
                         client=client,
                         stopper=self.stopper,
-                        pause_between_pairs_sec=1.5,
-                        max_runtime_sec=300.0,
+                        pause_between_pairs_sec=pause_between,
+                        max_runtime_sec=max_runtime_sec,
                     )
                     logger.info(
                         f"✅ [History Updater] Обновление истории завершено: "

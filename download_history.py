@@ -358,8 +358,10 @@ async def _execute_history_update(
             logger.info(f"📋 [History Updater] Загружено {len(pairs_to_update)} пар из hud.json")
         else:
             # Запрашиваем активные пары с Pocket Option
+            # [payout_filtered_v1] фильтр по payout + cap + приоритет пула
             otc = []
             real = []
+            payout_by_sym = {}
             try:
                 assets = await client.active_assets()
                 for a in assets:
@@ -367,6 +369,17 @@ async def _execute_history_update(
                         sym = a.get("symbol", "")
                         if not sym or sym in EXOTIC_BLACKLIST:
                             continue
+                        po_raw = a.get("payout", a.get("profit", a.get("percent")))
+                        po_val = None
+                        if po_raw is not None:
+                            try:
+                                po_val = float(po_raw)
+                                if po_val < 1.0:
+                                    po_val *= 100.0
+                            except Exception:
+                                po_val = None
+                        if po_val is not None:
+                            payout_by_sym[sym] = po_val
                         if sym.endswith("_otc"):
                             otc.append(sym)
                         else:
@@ -374,8 +387,54 @@ async def _execute_history_update(
             except Exception as e_assets:
                 logger.warning(f"Ошибка active_assets: {e_assets}")
 
-            pairs_to_update = otc + real
-            logger.info(f"📋 [History Updater] Найдено {len(pairs_to_update)} валютных пар на брокере")
+            candidates = otc + real
+            mode = cfg.get("history_update_pairs_limit", "state")
+
+            if mode == "payout_filtered" and candidates:
+                max_pairs = int(cfg.get("history_update_max_pairs", 20))
+                min_payout = float(cfg.get("history_update_min_payout", 80))
+                try:
+                    from pairs_manager import check_payout, _PAYOUT_CACHE
+                except Exception:
+                    check_payout = None
+                    _PAYOUT_CACHE = {}
+
+                scored = []
+                for sym in candidates:
+                    po = payout_by_sym.get(sym)
+                    if po is None and sym in _PAYOUT_CACHE:
+                        po = _PAYOUT_CACHE[sym][1]
+                    if po is None and check_payout is not None and client is not None:
+                        try:
+                            po = await check_payout(client, sym)
+                        except Exception:
+                            po = None
+                    if po is not None and po >= min_payout:
+                        scored.append((po, sym))
+                scored.sort(key=lambda x: x[0], reverse=True)
+
+                pool = list(pairs_from_hud or [])
+                selected = list(pool)
+                for po, sym in scored:
+                    if sym not in selected:
+                        selected.append(sym)
+                    if len(selected) >= max_pairs:
+                        break
+
+                pairs_to_update = selected[:max_pairs]
+                if not pairs_to_update:
+                    pairs_to_update = pool[:max_pairs]
+                logger.info(
+                    f"📋 [History Updater] payout_filtered: {len(pairs_to_update)} пар "
+                    f"(пул {len(pool)}, min payout {min_payout:.0f}%, cap {max_pairs})"
+                )
+            else:
+                pairs_to_update = candidates
+                if not pairs_to_update:
+                    pairs_to_update = list(pairs_from_hud or [])
+                logger.info(
+                    f"📋 [History Updater] Найдено {len(pairs_to_update)} валютных пар на брокере"
+                )
 
     if "--test" in sys.argv:
         test_candidates = [p for p in pairs_to_update if p in ("EURUSD_otc", "GBPUSD_otc", "USDJPY_otc")]
