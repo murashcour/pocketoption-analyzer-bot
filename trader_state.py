@@ -231,11 +231,13 @@ class TraderState:
                 self.session_deal_ids = set()
             if not hasattr(self, "turnover"):
                 self.turnover = 0.0
+            # [TURNOVER_SCOPE_FIX_v1] Считать только сделки текущей сессии (id в self.trade_ids)
+            _session_ids = set(self.trade_ids) if getattr(self, "trade_ids", None) else set()
             for _d in closed:
                 _id = _d.get("id")
                 if not _id or _id in self.session_deal_ids:
                     continue
-                if _d.get("openTimestamp", 0) < self.start_timestamp:
+                if _session_ids and _id not in _session_ids:
                     continue
                 self.session_deal_ids.add(_id)
                 _amt_raw = _d.get("amount", _d.get("amountUSD", 0))
