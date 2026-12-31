@@ -756,6 +756,29 @@ class Trader:
                             print(self.state.summary())
                         return
 
+            # [TURNOVER_STOP_v1] Лимит оборота за сессию (0 = без лимита)
+            _turnover_limit = float(CFG.get("turnover_limit", 0.0) or 0.0)
+            if _turnover_limit > 0 and self.state and getattr(self.state, "turnover", 0.0) >= _turnover_limit:
+                if self._is_series_active():
+                    cur_step = getattr(self.state, "adaptive_step", 1)
+                    s_pnl = getattr(self.state, "adaptive_series_pnl", 0.0)
+                    _tv_sig = round(getattr(self.state, "turnover", 0.0), 2)
+                    if getattr(self, "_last_limit_warn_turnover", None) != _tv_sig:
+                        self._last_limit_warn_turnover = _tv_sig
+                        logger.warning(
+                            f"⏳ Лимит оборота достигнут, но ожидаем закрытия текущей серии... "
+                            f"(${self.state.turnover:.2f}/${_turnover_limit:.2f}, Шаг {cur_step}, PnL серии: ${s_pnl:+.2f})"
+                        )
+                else:
+                    logger.warning(
+                        f"⏹ Автостоп: достигнут лимит оборота (${self.state.turnover:.2f}/${_turnover_limit:.2f}) | "
+                        f"Стек сброшен на Шаг 1, серия закрыта"
+                    )
+                    if self.state:
+                        logger.info(self.state.summary())
+                        print(self.state.summary())
+                    return
+
             # RU: Лимит максимального времени работы / EN: Max runtime limit
             if time.time() - self.start_time >= self.max_runtime_sec:
                 hours = self.max_runtime_sec / 3600

@@ -641,6 +641,9 @@ def get_combined_hud_data() -> Dict[str, Any]:
         "total_wins": hud.get("total_wins", 0),
         "total_losses": hud.get("total_losses", 0),
         "total_trades": hud.get("total_trades", 0),
+        "turnover": hud.get("turnover", 0.0),
+        "turnover_limit": float(hud.get("turnover_limit", cfg.get("turnover_limit", 0.0)) or 0.0),
+        # [turnover_ui_final]
         "win_trades": hud.get("win_trades", 0),
         "loss_trades": hud.get("loss_trades", 0),
         "ties": hud.get("ties", 0),
@@ -2048,7 +2051,12 @@ INDEX_HTML = """<!DOCTYPE html>
       const countStr = d.max_trades_enabled
         ? `Сделок: ${maxTr} | Выполнено: ${d.total_trades} (${d.win_trades}W / ${d.loss_trades}L / ${d.ties}T)`
         : `Серий: ${d.total_series} | Сделок: ${d.total_trades} (${d.win_trades}W / ${d.loss_trades}L / ${d.ties}T)`;
-      document.getElementById('val-counts').innerText = countStr;
+      const _turn = Number(d.turnover || 0);
+      const _turnLim = Number(d.turnover_limit || 0);
+      const _turnStr = _turnLim > 0
+        ? ` | Оборот: $${_turn.toFixed(2)} / $${_turnLim.toFixed(2)}`
+        : ` | Оборот: $${_turn.toFixed(2)}`;
+      document.getElementById('val-counts').innerText = countStr + _turnStr;
 
       document.getElementById('val-strategy').innerText = d.strategy_mode;
       document.getElementById('val-uptime').innerText = d.uptime_str;

@@ -1,3 +1,5 @@
+# TURNOVER_ACCUM_v1
+# TRADER_STATE_FIX_V2
 # -*- coding: utf-8 -*-
 """
 trader_state.py: Управление состоянием торговой сессии, счётчиками винрейта и статистикой.
@@ -43,6 +45,10 @@ class TraderState:
         self.total_trades = 0
         self.win_trades = 0
         self.loss_trades = 0
+        # [TRADER_STATE_FIX_V2] накопительный оборот и лимит (0 = без лимита)
+        self.turnover = 0.0
+        self.session_deal_ids = set()
+        self.turnover_limit = float(CFG.get("turnover_limit", 0.0) or 0.0)
         self.ties = 0
 
         self.max_steps: int = int(CFG.get("adaptive_max_steps", CFG.get("geometric_max_steps", CFG.get("martingale_steps_count", 13))))
@@ -165,7 +171,20 @@ class TraderState:
             self.pair_stats[pair]["losses"] += 1
             self.hour_stats[hour]["losses"] += 1
 
-    def record_trade(self, is_win, attempt: int = 1, is_tie: bool = False, pair: Optional[str] = None):
+    def add_turnover(self, amount: float):
+        """[TRADER_STATE_FIX_V2] Учёт оборота: сумма ставок за сессию."""
+        try:
+            self.turnover += float(amount)
+        except Exception:
+            pass
+
+    def turnover_limit_reached(self) -> bool:
+        return self.turnover_limit > 0 and self.turnover >= self.turnover_limit
+
+    def record_trade(self, is_win, attempt: int = 1, is_tie: bool = False, pair: Optional[str] = None, stake: Optional[float] = None):
+        # [TRADER_STATE_FIX_V2] если передан stake, учитываем оборот и здесь
+        if stake is not None:
+            self.add_turnover(stake)
         self.total_trades += 1
         target_p = pair or self.current_pair()
         if is_tie:
@@ -207,6 +226,25 @@ class TraderState:
             if self.total_series == 0 and not self.trade_ids:
                 return
 
+            # [TURNOVER_ACCUM_v1] Накопительный оборот по уникальным закрытым сделкам
+            if not hasattr(self, "session_deal_ids") or self.session_deal_ids is None:
+                self.session_deal_ids = set()
+            if not hasattr(self, "turnover"):
+                self.turnover = 0.0
+            for _d in closed:
+                _id = _d.get("id")
+                if not _id or _id in self.session_deal_ids:
+                    continue
+                if _d.get("openTimestamp", 0) < self.start_timestamp:
+                    continue
+                self.session_deal_ids.add(_id)
+                _amt_raw = _d.get("amount", _d.get("amountUSD", 0))
+                try:
+                    _amt = float(str(_amt_raw).replace(",", "."))
+                except (ValueError, TypeError):
+                    _amt = 0.0
+                self.turnover += _amt
+
             if self.trade_ids:
                 recent = [d for d in closed if d.get("id") in self.trade_ids]
             else:
@@ -222,12 +260,13 @@ class TraderState:
             if not recent:
                 return
 
-            self.win_trades = 0
-            self.loss_trades = 0
-            self.ties = 0
-            self.total_trades = 0
+            # [TRADER_STATE_FIX_V2] НЕ перезаписываем накопительные счётчики сессии:
+            # broker closed_deals() отдаёт максимум 1000 последних сделок.
+            # Считаем локальный аудит по окну recent только для лога.
+            recent_wins = 0
+            recent_losses = 0
+            recent_ties = 0
 
-            # Задача 4: таймаут 5 сек в цикле обработки
             for d in recent:
                 if time.time() - start_t > 5.0:
                     logger.warning("update_trade_stats_from_closed: таймаут 5с")
@@ -238,26 +277,30 @@ class TraderState:
                 except (ValueError, TypeError):
                     continue
                 if profit > 0:
-                    self.win_trades += 1
+                    recent_wins += 1
                 elif profit < 0:
-                    self.loss_trades += 1
+                    recent_losses += 1
                 else:
-                    self.ties += 1
+                    recent_ties += 1
 
-            self.total_trades = self.win_trades + self.loss_trades + self.ties
-            _denom = self.win_trades + self.loss_trades
-            _trade_wr = (self.win_trades / _denom * 100) if _denom > 0 else 0.0
+            recent_total = recent_wins + recent_losses + recent_ties
+            _denom = recent_wins + recent_losses
+            _trade_wr = (recent_wins / _denom * 100) if _denom > 0 else 0.0
 
-            # Задача 5: Снижаем частоту логов summary (не чаще раз в 60 сек или при изменении числа сделок)
             last_summary = getattr(self, "_last_summary_log_time", 0.0)
             last_cnt = getattr(self, "_last_logged_trades_cnt", -1)
-            if (now - last_summary >= 60.0) or (self.total_trades != last_cnt):
+            cum_total = self.total_trades
+            if (now - last_summary >= 60.0) or (cum_total != last_cnt):
                 self._last_summary_log_time = now
-                self._last_logged_trades_cnt = self.total_trades
+                self._last_logged_trades_cnt = cum_total
+                _cum_denom = self.win_trades + self.loss_trades
+                _cum_wr = (self.win_trades / _cum_denom * 100) if _cum_denom > 0 else 0.0
                 logger.info(
-                    f"📊 Статистика за сессию: {self.total_trades} "
+                    f"📊 Статистика за сессию (накопительно): {cum_total} "
                     f"(✅ {self.win_trades} / ❌ {self.loss_trades} / ⚪ {self.ties}) "
-                    f"| WR {_trade_wr:.1f}% | closed={len(closed)}, recent={len(recent)}"
+                    f"| WR {_cum_wr:.1f}% | turnover=${self.turnover:.2f} "
+                    f"| recent_window={recent_total} "
+                    f"({recent_wins}W/{recent_losses}L/{recent_ties}T) | closed={len(closed)}"
                 )
         except Exception as e:
             logger.debug(f"Ошибка update_trade_stats_from_closed: {e}")

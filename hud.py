@@ -336,6 +336,9 @@ def save_hud_to_json(
         "next_ref": round(next_ref, 2),
         "total_skips": state.total_skips,
         "total_pair_changes": state.total_pair_changes,
+        "turnover": round(getattr(state, "turnover", 0.0), 2),
+        "turnover_limit": round(float(getattr(state, "turnover_limit", 0.0) or 0.0), 2),
+        # [turnover_ui_final]
         "wins_by_attempt": export_attempts,
         "max_trades": getattr(state, "max_trades", None),
         # [Arena.ai Agent / Метрики адаптивной лестницы]
