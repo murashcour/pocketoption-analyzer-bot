@@ -174,8 +174,8 @@ def get_reference_step(balance: float) -> float:
 
 
 def get_next_reference_step(balance: float) -> float:
-    """RU: Возвращает следующую целевую полку баланса. / EN: Returns next reference target tier."""
-    current = get_reference_step(balance)
+    # [REF_LADDER_OFF_v1] лесенка Reference отключена
+    return balance
 
     if current < 100:
         return current + 10
@@ -513,7 +513,7 @@ class Trader:
             _new_ref = get_reference_step(current_balance)
             if _new_ref > self.reference_balance:
                 _old_ref = self.reference_balance
-                self.reference_balance = _new_ref
+                # [REF_LADDER_OFF_v1] self.reference_balance = _new_ref (отключено)
                 logger.info(f"📈 Reference обновлён: ${_old_ref:.0f} → ${_new_ref:.0f}")
 
             _lim, _threshold, _desc = calc_drawdown_threshold(
@@ -540,7 +540,7 @@ class Trader:
                 pause_sec = CFG.get("drawdown_pause_sec", 1800)
                 logger.info(f"⏸ Пауза при просадке {pause_sec//60} мин...")
                 await self.stopper.sleep(pause_sec)
-                self.reference_balance = current_balance
+                # [REF_LADDER_OFF_v1] self.reference_balance = current_balance (отключено)
                 logger.info(f"✅ После паузы. Новый reference: ${self.reference_balance:.2f}")
                 return False
         except Exception as e:
@@ -812,7 +812,7 @@ class Trader:
                         _new_ref = get_reference_step(current_balance)
                         if _new_ref > self.reference_balance:
                             _old_ref = self.reference_balance
-                            self.reference_balance = _new_ref
+                            # [REF_LADDER_OFF_v1] self.reference_balance = _new_ref (отключено)
                             logger.info(f"📈 Reference обновлён: ${_old_ref:.0f} → ${_new_ref:.0f}")
 
                         # Проверяем просадку перед открытием нового цикла (когда нет активной серии)
