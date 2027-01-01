@@ -1,3 +1,4 @@
+# PAYOUT_FRESH_FIX_v1
 # -*- coding: utf-8 -*-
 """
 pairs_manager.py: Управление валютными парами, мониторинг payout и фильтрация блэклиста.
