@@ -47,7 +47,7 @@ TARGET_PCT = 10.0
 STOP_LOSS_PCT = 35.0
 SSID_FILE = os.path.expanduser("~/.po_ssid")
 MODE = os.getenv("MM_MODE", "advisor").strip().lower()
-HUD_MANUAL_JSON = Path("hud_manual.json")
+HUD_MANUAL_JSON = Path("hud_manager.json")
 
 
 # =====================================================================
