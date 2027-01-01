@@ -93,13 +93,13 @@ def parse_payout(raw) -> Optional[float]:
     return None
 
 
-async def check_payout(client, asset: str) -> Optional[float]:
-    """RU: Запрос актуального payout через API с кэшированием на 300 сек (5 мин)."""
+async def check_payout(client, asset: str, force: bool = False) -> Optional[float]:
+    """RU: Запрос актуального payout через API с кэшированием на 30 сек (force=True — без кэша)."""
     global _PAYOUT_CACHE
     now = time.time()
-    if asset in _PAYOUT_CACHE:
+    if not force and asset in _PAYOUT_CACHE:
         ts, val = _PAYOUT_CACHE[asset]
-        if (now - ts) < 300.0 and val is not None:
+        if (now - ts) < 30.0 and val is not None:
             return val
 
     try:
@@ -129,7 +129,7 @@ async def _ensure_good_payout(client, pair: str, step_name: str, state, stopper)
         if stopper.requested():
             return pair, changed, False
 
-        live_payout = await check_payout(client, pair)
+        live_payout = await check_payout(client, pair, force=True)
         pmin, pmax = get_payout_range(pair)
 
         if live_payout is not None and pmin <= live_payout <= pmax:
