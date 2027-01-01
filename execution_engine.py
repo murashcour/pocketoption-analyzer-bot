@@ -1,3 +1,4 @@
+# PAYOUT_FRESH_FIX_v1
 # -*- coding: utf-8 -*-
 """
 execution_engine.py: Исполнение ордеров, управление сериями ставок (Мартингейл, Адаптивная лестница, Усреднение).
@@ -263,7 +264,7 @@ async def _open_deal_raw(client, p: str, step_idx: int, sig: str, steps: list, s
     try:
         bet = steps[step_idx] if (isinstance(steps, list) and 0 <= step_idx < len(steps)) else (steps[0] if steps else 1.0)
 
-        live_payout = await check_payout(client, p)
+        live_payout = await check_payout(client, p, force=True)
         pmin, pmax = get_payout_range(p)
         if live_payout is None or live_payout < pmin or live_payout > pmax:
             logger.warning(f"   ⚠ FIX_SESSION: Payout изменился перед открытием: {live_payout}% вне [{pmin}, {pmax}]%. Отмена сделки.")
@@ -430,7 +431,7 @@ async def _open_step_1(client, pair: str, signal: str, entry_price: float,
                 pair = state.current_pair()
                 pairs_tried += 1
 
-                live_payout = await check_payout(client, pair)
+                live_payout = await check_payout(client, pair, force=True)
                 pmin, pmax = get_payout_range(pair)
                 if live_payout is None or live_payout < pmin or live_payout > pmax:
                     await stopper.sleep(2)
