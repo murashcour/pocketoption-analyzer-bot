@@ -807,9 +807,9 @@ async def run_martingale_series(client, pair: str, signal: str, stopper: StopChe
         # [WAIT_CANDLE_START_FIX_v1] Ожидание начала 1м свечи перед открытием сделки
         if CFG.get("wait_candle_start_enabled", True):
             if not await _wait_candle_start(stopper, max_sec=CFG.get("candle_start_max_sec", 8)):
-                logger.warning(f"   ⚠ {MARKER}: _wait_candle_start прерван (stopper) — отмена входа")
+                logger.warning(f"   ⚠ WAIT_CANDLE_START_FIX_v1: _wait_candle_start прерван (stopper) — отмена входа")
                 return False
-            logger.info(f"   ⏱ {MARKER}: свеча синхронизирована, открываю сделку шага {step_num}")
+            logger.info(f"   ⏱ WAIT_CANDLE_START_FIX_v1: свеча синхронизирована, открываю сделку шага {step_num}")
 
         deal = await _open_deal_raw(client, pair, 0, signal, [cur_bet], stopper, safe_entry, state)
         if deal is None:
